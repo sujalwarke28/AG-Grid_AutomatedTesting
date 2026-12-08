@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.aggrid.qa</groupId>
+    <artifactId>ag-grid-selenium-suite</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>AG Grid Selenium Automation Suite</name>
+    <description>
+        Selenium WebDriver 4 + TestNG functional test suite for the AG Grid
+        data grid, implemented with the Page Object Model.
+    </description>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <selenium.version>4.33.0</selenium.version>
+        <testng.version>7.11.0</testng.version>
+        <slf4j.version>2.0.17</slf4j.version>
+        <extentreports.version>5.1.2</extentreports.version>
+
+        <surefire.version>3.5.6</surefire.version>
+        <compiler.plugin.version>3.14.1</compiler.plugin.version>
+
+        <!-- Overridable from the command line: -Dsuite=... -Dtarget=... -Dheadless=... -->
+        <suite>src/test/resources/suites/regression.xml</suite>
+        <target>remote</target>
+        <headless>true</headless>
+    </properties>
+
+    <dependencies>
+        <!-- Browser automation. Selenium Manager (bundled) resolves chromedriver,
+             so no WebDriverManager dependency and no manual driver download. -->
+        <dependency>
+            <groupId>org.seleniumhq.selenium</groupId>
+            <artifactId>selenium-java</artifactId>
+            <version>${selenium.version}</version>
+        </dependency>
+
+        <!-- Test management, grouping, data providers, listeners, reporting -->
+        <dependency>
+            <groupId>org.testng</groupId>
+            <artifactId>testng</artifactId>
+            <version>${testng.version}</version>
+        </dependency>
+
+        <!-- Keeps Selenium's SLF4J logging from falling back to a no-op binder -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-simple</artifactId>
+            <version>${slf4j.version}</version>
+        </dependency>
+
+        <!-- Extent Reports: the interactive HTML execution report. Surefire's
+             own output is a bare list; this adds per-test steps, the failure
+             screenshot inline, environment metadata and a pass/fail dashboard.
+             Driven by ExtentReportListener, registered in the suite XML files. -->
+        <dependency>
+            <groupId>com.aventstack</groupId>
+            <artifactId>extentreports</artifactId>
+            <version>${extentreports.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>${compiler.plugin.version}</version>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>${surefire.version}</version>
+                <configuration>
+                    <suiteXmlFiles>
+                        <suiteXmlFile>${suite}</suiteXmlFile>
+                    </suiteXmlFiles>
+                    <!-- Surefire writes JUnit-style XML into target/surefire-reports,
+                         which is what Jenkins' junit step consumes. -->
+                    <reportsDirectory>${project.build.directory}/surefire-reports</reportsDirectory>
+                    <!-- A functional failure must fail the build, never be swallowed. -->
+                    <testFailureIgnore>false</testFailureIgnore>
+                    <systemPropertyVariables>
+                        <target>${target}</target>
+                        <headless>${headless}</headless>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

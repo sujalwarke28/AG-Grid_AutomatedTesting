@@ -1,0 +1,17 @@
+{
+  "name": "ag-grid-cypress-suite",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent Cypress automation suite for the AG Grid data grid",
+  "scripts": {
+    "test": "cypress run --browser chrome",
+    "test:local": "cypress run --browser chrome --expose target=local",
+    "test:remote": "cypress run --browser chrome --expose target=remote",
+    "test:headed": "cypress run --browser chrome --headed --expose target=local",
+    "open": "cypress open"
+  },
+  "devDependencies": {
+    "cypress": "^16.5.0",
+    "mocha-junit-reporter": "^2.2.1"
+  }
+}

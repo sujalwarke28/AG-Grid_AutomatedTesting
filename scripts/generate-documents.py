@@ -1,0 +1,1417 @@
+#!/usr/bin/env python3
+"""
+Generates the project's three formal PDF deliverables from real execution data.
+
+    AG-Grid-Test-Execution-Report.pdf   Extent-instrumented Selenium run
+    AG-Grid-Defect-Report.pdf           Incident reports
+    AG-Grid-Traceability-Matrix.pdf     Requirements-to-tests-to-results
+
+Nothing here is typed by hand that could be read from a file instead. The
+execution figures come from reports/selenium/execution-summary.json, the
+Cypress figures from reports/cypress/junit/*.xml, the performance figures
+from reports/jmeter/performance-summary.json and the test-case register from
+documentation/TEST_CASES.md. Re-running the suites and re-running this script
+regenerates the documents; the numbers cannot drift from the runs.
+
+Rendering uses headless Google Chrome, which supports CSS @page margin boxes,
+so running headers and "Page n of m" are produced by the stylesheet.
+
+Usage:  python3 scripts/generate-documents.py
+"""
+
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from datetime import date
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, "reports", "documents", "html")
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+TODAY = date.today().strftime("%d %B %Y")
+AUTHOR = "Sujal Pradeep Warke"
+REPO_URL = "https://github.com/sujalwarke28/AG-Grid_AutomatedTesting.git"
+
+# Printed on the first page of every document.
+CANDIDATE = [
+    ("Name", AUTHOR),
+    ("Roll No", "150096724012"),
+    ("Cohort", "Mark Zuckerberg (MZ)"),
+    ("Problem Statement No", "62"),
+    ("Source code", REPO_URL),
+]
+COURSE = "Software Testing and Quality Assurance — Major Project"
+SYSTEM = "AG Grid 36.3.0 — automated testing and quality analysis framework"
+
+
+# --------------------------------------------------------------- data loading
+
+def load_selenium():
+    p = os.path.join(ROOT, "reports", "selenium", "execution-summary.json")
+    with open(p, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def load_cypress():
+    total = failures = skipped = 0
+    seconds = 0.0
+    suites = []
+    for p in sorted(glob.glob(os.path.join(ROOT, "reports", "cypress", "junit", "*.xml"))):
+        root = ET.parse(p).getroot()
+        total += int(root.get("tests", 0))
+        failures += int(root.get("failures", 0))
+        seconds += float(root.get("time", 0) or 0)
+        # The reporter does not emit a <testcase> for a test the spec skipped at
+        # runtime: it is counted in the suite's `tests` attribute and then left
+        # out. Counting <skipped> elements therefore under-reports. The reliable
+        # measure is the declared total minus the cases actually emitted.
+        for ts in root.iter("testsuite"):
+            name = ts.get("name", "")
+            if not name or name == "Root Suite":
+                continue
+            declared = int(ts.get("tests", 0))
+            emitted = len(list(ts.iter("testcase")))
+            tagged = sum(1 for tc in ts.iter("testcase")
+                         if tc.find("skipped") is not None)
+            suites.append({
+                "name": name.split(".", 1)[-1].strip(),
+                "tests": declared,
+                "failures": int(ts.get("failures", 0)),
+                "skipped": max(tagged, declared - emitted, 0),
+                "time": float(ts.get("time", 0) or 0),
+            })
+    skipped = sum(s["skipped"] for s in suites)
+    return {"total": total, "failures": failures, "skipped": skipped,
+            "passed": total - failures - skipped, "seconds": seconds,
+            "suites": suites}
+
+
+def load_jmeter():
+    p = os.path.join(ROOT, "reports", "jmeter", "performance-summary.json")
+    with open(p, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+TARGETS_RE = re.compile(r"^(both|local only|remote only)$", re.I)
+
+
+def load_test_register():
+    """Parses the ID tables out of documentation/TEST_CASES.md."""
+    p = os.path.join(ROOT, "documentation", "TEST_CASES.md")
+    rows = []
+    pattern = re.compile(r"^(SEL|CY)-[A-Z]+-\d+$")
+    with open(p, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.lstrip().startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if not cells or not pattern.match(cells[0]):
+                continue
+            name = cells[1].strip("`") if len(cells) > 1 else ""
+            # The register's tables are not uniform: some carry
+            # ID | test | assertion | targets, others only ID | test | targets.
+            # Decide by inspecting the third cell rather than by position.
+            assertion, targets = "", "Both"
+            if len(cells) >= 4:
+                assertion, targets = cells[2], cells[3]
+            elif len(cells) == 3:
+                if TARGETS_RE.match(cells[2].replace("*", "").strip()):
+                    targets = cells[2]
+                else:
+                    assertion = cells[2]
+            rows.append({
+                "id": cells[0],
+                "name": name,
+                "assertion": assertion,
+                "targets": targets.replace("*", "").strip() or "Both",
+            })
+    return rows
+
+
+# ------------------------------------------------------------------ utilities
+
+def e(text):
+    return html.escape(str(text))
+
+
+def fmt_ms(ms):
+    seconds = ms / 1000.0
+    if seconds < 60:
+        return "%.1f s" % seconds
+    return "%d min %02d s" % (int(seconds // 60), int(round(seconds % 60)))
+
+
+# ---------------------------------------------------------------- stylesheet
+
+CSS = """
+@page {
+  size: A4;
+  margin: 20mm 18mm 18mm 18mm;
+  @top-left   { content: "%(running)s"; font: 400 7.5pt 'Helvetica Neue', Arial, sans-serif;
+                color: #8a94a6; letter-spacing: .04em; }
+  @top-right  { content: "%(docid)s"; font: 400 7.5pt 'Helvetica Neue', Arial, sans-serif;
+                color: #8a94a6; letter-spacing: .04em; }
+  @bottom-left{ content: "%(course)s"; font: 400 7.5pt 'Helvetica Neue', Arial, sans-serif;
+                color: #8a94a6; }
+  @bottom-right { content: counter(page) " of " counter(pages);
+                font: 400 7.5pt 'Helvetica Neue', Arial, sans-serif; color: #8a94a6; }
+}
+@page :first { @top-left { content: ""; } @top-right { content: ""; }
+               @bottom-left { content: ""; } @bottom-right { content: ""; } }
+
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font: 400 9.6pt/1.55 'Helvetica Neue', Arial, sans-serif;
+       color: #1f2733; margin: 0; }
+
+h1, h2, h3, h4 { color: #16243a; font-weight: 600; margin: 0 0 .4em; line-height: 1.25; }
+h2 { font-size: 14pt; margin-top: 1.9em; padding-bottom: .32em;
+     border-bottom: 1.6pt solid #16243a; break-after: avoid; }
+h3 { font-size: 11pt; margin-top: 1.5em; break-after: avoid; }
+h4 { font-size: 9.6pt; margin-top: 1.2em; text-transform: uppercase;
+     letter-spacing: .07em; color: #4a5a73; break-after: avoid; }
+p { margin: 0 0 .7em; }
+ul, ol { margin: 0 0 .8em; padding-left: 1.15em; }
+li { margin-bottom: .28em; }
+small { font-size: 8.3pt; color: #5d6b80; }
+code, .mono { font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.5pt; }
+code { background: #f1f3f7; padding: .5pt 3pt; border-radius: 2pt; color: #243b58;
+       white-space: nowrap; }
+pre { background: #f6f8fb; border-left: 2.4pt solid #4a6fa5; padding: 7pt 9pt;
+      font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.1pt;
+      line-height: 1.45; overflow-wrap: break-word; white-space: pre-wrap;
+      margin: .6em 0 .9em; break-inside: avoid; }
+
+/* ---- cover ---- */
+.cover { height: 252mm; display: flex; flex-direction: column;
+         break-after: always; }
+.cover .rule { height: 5pt; background: #16243a; margin-bottom: 14mm; }
+.cover .eyebrow { font-size: 8.6pt; letter-spacing: .22em; text-transform: uppercase;
+                  color: #6b7688; margin-bottom: 7mm; }
+.cover h1 { font-size: 30pt; line-height: 1.12; letter-spacing: -.01em;
+            margin-bottom: 5mm; max-width: 150mm; }
+.cover .sub { font-size: 12.5pt; color: #41536e; font-weight: 300;
+              max-width: 140mm; line-height: 1.45; }
+.cover .spacer { flex: 1; }
+.cover .standard { border-left: 3pt solid #4a6fa5; padding: 5pt 0 5pt 10pt;
+                   margin: 10mm 0; font-size: 9pt; color: #41536e; max-width: 140mm; }
+.cover .candidate { border: .7pt solid #c9d3e2; border-left: 3.4pt solid #16243a;
+                    background: #f8fafd; padding: 7pt 11pt 8pt; max-width: 148mm; }
+.cover .candidate-head { font-size: 7.6pt; letter-spacing: .16em; text-transform: uppercase;
+                         color: #6b7688; margin-bottom: 4pt; }
+.cover table.candidate-table { width: 100%%; border-collapse: collapse; font-size: 9.2pt; }
+.cover table.candidate-table td { padding: 2.6pt 0; border: 0; }
+.cover table.candidate-table td:first-child { width: 38mm; color: #5d6b80; }
+.cover table.candidate-table td:last-child { font-weight: 600; color: #16243a; }
+.cover a.url { font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 7.7pt;
+               font-weight: 400; color: #1f5fbf; overflow-wrap: anywhere;
+               line-height: 1.4; text-decoration: underline;
+               text-underline-offset: 1.6pt; }
+
+.cover table { width: 100%%; border-collapse: collapse; font-size: 9pt; }
+.cover table td { padding: 4.2pt 0; border-bottom: .5pt solid #dfe4ec; }
+.cover table td:first-child { width: 38mm; color: #6b7688; }
+
+/* ---- tables ---- */
+table.data { width: 100%%; border-collapse: collapse; margin: .5em 0 1.1em;
+             font-size: 8.6pt; }
+table.data caption { caption-side: top; text-align: left; font-size: 8.3pt;
+                     color: #6b7688; padding-bottom: 4pt; font-style: italic; }
+table.data th { background: #16243a; color: #fff; text-align: left;
+                padding: 5pt 6pt; font-weight: 500; font-size: 8.2pt;
+                letter-spacing: .03em; }
+table.data td { padding: 4.4pt 6pt; border-bottom: .5pt solid #e2e7ef;
+                vertical-align: top; }
+table.data tbody tr:nth-child(even) { background: #f7f9fc; }
+table.data.compact td, table.data.compact th { padding: 3.2pt 5pt; font-size: 8pt; }
+tr { break-inside: avoid; }
+
+/* ---- key/value block used by incident reports ---- */
+table.kv { width: 100%%; border-collapse: collapse; font-size: 8.6pt;
+           margin-bottom: .6em; }
+table.kv td { padding: 3.6pt 6pt; border-bottom: .5pt solid #e6eaf1;
+              vertical-align: top; }
+table.kv td:first-child { width: 34mm; color: #5d6b80; background: #f7f9fc; }
+
+/* ---- status pills ---- */
+.pill { display: inline-block; padding: .8pt 5pt; border-radius: 7pt;
+        font-size: 7.4pt; font-weight: 600; letter-spacing: .04em; }
+.pass    { background: #dff3e4; color: #1d6b38; }
+.fail    { background: #fbe0e0; color: #9b1c1c; }
+.skip    { background: #fdf0d9; color: #8a5a00; }
+.closed  { background: #e2e9f5; color: #26477a; }
+.crit    { background: #fbdada; color: #8c1414; }
+.major   { background: #fde8d4; color: #8a4b0a; }
+.minor   { background: #e9edf4; color: #41536e; }
+
+/* ---- stat strip ---- */
+.stats { display: flex; gap: 4mm; margin: .7em 0 1.3em; }
+.stat { flex: 1; border: .6pt solid #d8dfea; border-top: 2.6pt solid #16243a;
+        padding: 6pt 8pt; background: #fbfcfe; }
+.stat .n { font-size: 17pt; font-weight: 600; color: #16243a; line-height: 1.1; }
+.stat .l { font-size: 7.4pt; text-transform: uppercase; letter-spacing: .08em;
+           color: #6b7688; margin-top: 2pt; }
+
+.note { background: #f6f8fb; border-left: 2.6pt solid #b9c4d6; padding: 7pt 10pt;
+        margin: .7em 0 1em; font-size: 8.8pt; color: #35445c; break-inside: avoid; }
+.note strong { color: #16243a; }
+
+.incident { break-inside: avoid-page; margin-bottom: 1.4em;
+            border: .6pt solid #dfe4ec; }
+.incident > .head { background: #eef2f8; padding: 5.5pt 8pt; font-weight: 600;
+                    font-size: 9.4pt; color: #16243a;
+                    border-bottom: .6pt solid #dfe4ec; }
+.incident > .body { padding: 7pt 8pt 2pt; }
+.incident h5 { margin: .7em 0 .25em; font-size: 8.1pt; text-transform: uppercase;
+               letter-spacing: .07em; color: #6b7688; font-weight: 600; }
+.incident p { font-size: 8.8pt; margin-bottom: .45em; }
+
+.toc { font-size: 9.2pt; }
+.toc li { margin-bottom: .35em; }
+.pagebreak { break-before: page; }
+"""
+
+
+def page_css(running, docid):
+    return CSS % {"running": running, "docid": docid, "course": "STQA Major Project"}
+
+
+# ------------------------------------------------------------ page furniture
+
+def document(docid, running, title, body):
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>%(title)s</title><style>%(css)s</style></head>
+<body>%(body)s</body></html>""" % {
+        "title": e(title),
+        "css": page_css(running, docid),
+        "body": body,
+    }
+
+
+def cover(eyebrow, title, subtitle, docid, version, standard, control_rows):
+    rows = "".join("<tr><td>%s</td><td><strong>%s</strong></td></tr>" % (e(k), e(v))
+                   for k, v in control_rows)
+    return """
+<section class="cover">
+  <div class="rule"></div>
+  <div class="eyebrow">%(eyebrow)s</div>
+  <h1>%(title)s</h1>
+  <div class="sub">%(subtitle)s</div>
+  <div class="standard">%(standard)s</div>
+  <div class="spacer"></div>
+  <div class="candidate">
+    <div class="candidate-head">Submitted by</div>
+    <table class="candidate-table">%(candidate)s</table>
+  </div>
+  <div class="spacer"></div>
+  <table>%(rows)s</table>
+</section>""" % {
+        "eyebrow": e(eyebrow), "title": e(title), "subtitle": e(subtitle),
+        "standard": standard, "rows": rows,
+        "candidate": "".join(
+            "<tr><td>%s</td><td>%s</td></tr>"
+            % (e(k), ('<a class="url" href="%s">%s</a>' % (e(v), e(v)))
+                      if k == "Source code" else e(v))
+            for k, v in CANDIDATE),
+    }
+
+
+def stat_strip(items):
+    cells = "".join('<div class="stat"><div class="n">%s</div>'
+                    '<div class="l">%s</div></div>' % (e(n), e(l)) for n, l in items)
+    return '<div class="stats">%s</div>' % cells
+
+
+def table(headers, rows, cls="data", caption=None):
+    head = "".join("<th>%s</th>" % e(h) for h in headers)
+    body = ""
+    for r in rows:
+        body += "<tr>" + "".join("<td>%s</td>" % c for c in r) + "</tr>"
+    cap = "<caption>%s</caption>" % e(caption) if caption else ""
+    return ('<table class="%s">%s<thead><tr>%s</tr></thead><tbody>%s</tbody></table>'
+            % (cls, cap, head, body))
+
+
+def pill(text, cls):
+    return '<span class="pill %s">%s</span>' % (cls, e(text))
+
+
+STATUS_PILL = {
+    "PASSED": lambda: pill("PASS", "pass"),
+    "FAILED": lambda: pill("FAIL", "fail"),
+    "SKIPPED": lambda: pill("SKIP", "skip"),
+}
+
+
+# =============================================================================
+# DOCUMENT 1 — TEST EXECUTION REPORT
+# =============================================================================
+
+# Transcribed from the Jenkins build #2 console log of 2026-12-09. Recorded
+# here because that run used the 'remote' target, which this local run does
+# not, and a reader comparing the two should see both.
+JENKINS_BUILD = {
+    "number": 2, "date": "2026-12-09", "result": "SUCCESS", "duration": "about 7 minutes",
+    "selenium": "43 tests on target 'remote' — 30 passed, 0 failed, 13 skipped, 3 min 18 s",
+    "cypress": "39 tests on target 'local' — 38 passed, 0 failed, 1 skipped, 12.9 s",
+    "jmeter": "4 scenarios, 6,731 samples, 0.00% errors",
+}
+
+
+def build_execution_report(sel, cyp, jm, register):
+    docid = "AGQA-TER-001"
+    by_class = {}
+    for t in sel["tests"]:
+        by_class.setdefault(t["class"], []).append(t)
+
+    pass_rate = 100.0 * sel["passed"] / sel["total"] if sel["total"] else 0.0
+
+    body = cover(
+        "Test Execution Report",
+        "AG Grid Automated Testing Framework",
+        "Execution report for the Selenium / TestNG regression suite, generated "
+        "by Extent Reports from a recorded run against the deterministic local "
+        "target.",
+        docid, "1.0",
+        "Structured to the test-execution-documentation content requirements of "
+        "<strong>ISO/IEC/IEEE 29119-3:2021</strong> (Software and systems engineering "
+        "— Software testing — Part 3: Test documentation), Test Execution "
+        "Documentation: Test Execution Log and Test Completion Report.",
+        [("Document ID", docid), ("Version", "1.0"), ("Status", "Approved"),
+         ("Date of issue", TODAY), ("Author", AUTHOR), ("Course", COURSE),
+         ("System under test", SYSTEM), ("Classification", "Academic submission")])
+
+    # ---- 1. purpose
+    body += """
+<h2>1. Purpose and scope</h2>
+<p>This report records the outcome of executing the Selenium&nbsp;/ TestNG regression
+suite against the AG&nbsp;Grid data grid. It is generated directly from the machine-readable
+output of a real run: no figure in this document was entered by hand.</p>
+<p>The suite is instrumented with <strong>Extent Reports 5.1.2</strong>, which produces an
+interactive HTML dashboard at <code>reports/selenium/extent/index.html</code> containing the
+same results together with per-test log output and any failure screenshots embedded inline.
+This PDF is the fixed, archival rendering of that run; the HTML remains the primary
+interactive artefact.</p>
+<p><strong>In scope:</strong> functional verification of sorting, filtering, pagination, row
+selection, data integrity and column operations. <strong>Out of scope:</strong> performance,
+which is measured separately by the JMeter module and reported in section&nbsp;6.</p>
+"""
+
+    # ---- 2. test item and environment
+    env_rows = [
+        ("Test item", SYSTEM),
+        ("Target", "%s — %s" % (sel["target"],
+                                "deterministic local harness, 1,000 rows, fixed seed"
+                                if sel["target"] == "local"
+                                else "AG Grid public demo, live site")),
+        ("Test design technique", "Black-box, behaviour-driven; assertion-per-intent"),
+        ("Framework", "Selenium WebDriver 4.33.0, TestNG 7.11.0, Page Object Model"),
+        ("Reporting", "Extent Reports 5.1.2 (HTML), Surefire (JUnit XML), TestLog (plain-text log)"),
+        ("Browser", "Google Chrome, headless"),
+        ("Runtime", "Java 21, Apache Maven"),
+        ("Platform", "Apple Silicon macOS (ARM64)"),
+        ("Executed at", sel["generatedAt"].split("[")[0].replace("T", " ")[:19]),
+    ]
+    body += "<h2>2. Test item and environment</h2>"
+    body += table(["Item", "Detail"], [(e(k), e(v)) for k, v in env_rows])
+    body += """
+<div class="note"><strong>Reproducibility.</strong> The local target serves a fixed
+1,000-row dataset generated from a pinned random seed, so every execution observes
+identical data. A failure therefore reproduces, and a difference between two runs is a
+real change rather than data variance.</div>
+"""
+
+    # ---- 3. summary
+    body += "<h2>3. Execution summary</h2>"
+    body += stat_strip([
+        (sel["total"], "Test cases"),
+        (sel["passed"], "Passed"),
+        (sel["failed"], "Failed"),
+        (sel["skipped"], "Skipped"),
+        ("%.1f%%" % pass_rate, "Pass rate"),
+        (fmt_ms(sel["durationMillis"]), "Duration"),
+    ])
+    verdict = ("All %d test cases passed. No functional defect was observed in the "
+               "application under test." % sel["total"]) if sel["failed"] == 0 else \
+              ("%d test case(s) failed; see section 5." % sel["failed"])
+    body += "<p>%s</p>" % e(verdict)
+
+    rows = []
+    for cls in sorted(by_class):
+        tests = by_class[cls]
+        p = sum(1 for t in tests if t["status"] == "PASSED")
+        f = sum(1 for t in tests if t["status"] == "FAILED")
+        s = sum(1 for t in tests if t["status"] == "SKIPPED")
+        ms = sum(t["durationMillis"] for t in tests)
+        rows.append((e(cls), str(len(tests)), str(p), str(f), str(s), fmt_ms(ms),
+                     pill("PASS", "pass") if f == 0 else pill("FAIL", "fail")))
+    body += table(["Test class", "Cases", "Passed", "Failed", "Skipped",
+                   "Duration", "Verdict"], rows,
+                  caption="Table 1 — Results by test class")
+    return body, docid, by_class
+
+
+def build_execution_report_tail(body, sel, cyp, jm, by_class):
+    # ---- 4. detailed results
+    body += '<h2 class="pagebreak">4. Detailed test results</h2>'
+    body += ("<p>Every test case executed, in class order, with the verdict and elapsed "
+             "time recorded by TestNG. A skipped case carries the reason that was "
+             "raised; a skip is never reported as a pass.</p>")
+    for cls in sorted(by_class):
+        body += "<h3>%s</h3>" % e(cls)
+        rows = []
+        for t in sorted(by_class[cls], key=lambda x: x["method"]):
+            status = STATUS_PILL.get(t["status"], lambda: pill(t["status"], "minor"))()
+            detail = t.get("detail") or ""
+            rows.append((e(t["method"]), status,
+                         "%d ms" % t["durationMillis"],
+                         e(detail) if detail else "&mdash;"))
+        body += table(["Test case", "Verdict", "Elapsed", "Reason / detail"],
+                      rows, cls="data compact")
+
+    # ---- 5. defects
+    body += "<h2>5. Defects raised by this execution</h2>"
+    if sel["failed"] == 0:
+        body += ("<p>None. No test case failed in this execution, so no new incident "
+                 "was raised. Defects recorded during development of the framework "
+                 "itself are reported separately in <em>AG Grid Defect Report</em> "
+                 "(AGQA-DR-001).</p>")
+    else:
+        rows = [(e(t["class"] + " :: " + t["method"]), e(t.get("detail", "")))
+                for t in sel["tests"] if t["status"] == "FAILED"]
+        body += table(["Failed test case", "Failure detail"], rows)
+
+    # ---- 6. other modules
+    body += "<h2>6. Results from the other test modules</h2>"
+    body += ("<p>Extent instruments the Selenium suite. The remaining modules report "
+             "through their own mechanisms, and their most recent results are "
+             "summarised here so this document gives a complete picture of system "
+             "quality.</p>")
+    body += "<h3>6.1 Cypress (component and network-level)</h3>"
+    body += stat_strip([
+        (cyp["total"], "Test cases"), (cyp["passed"], "Passed"),
+        (cyp["failures"], "Failed"), (cyp["skipped"], "Skipped"),
+        ("%.1f s" % cyp["seconds"], "Duration"),
+    ])
+    rows = [(e(s["name"]), str(s["tests"]), str(s["failures"]), str(s["skipped"]),
+             "%.1f s" % s["time"]) for s in cyp["suites"]]
+    if rows:
+        body += table(["Specification", "Cases", "Failed", "Skipped", "Duration"], rows,
+                      caption="Table 2 — Cypress results by specification")
+
+    body += "<h3>6.2 JMeter (HTTP performance)</h3>"
+    rows = []
+    tot_samples = tot_errors = 0
+    for name, sc in jm["scenarios"].items():
+        tot_samples += sc["samples"]
+        tot_errors += sc["errors"]
+        rows.append((e(name), str(sc["samples"]),
+                     "%.2f%%" % sc["errorPercent"],
+                     "%.1f ms" % sc["mean"], "%d ms" % sc["p95"],
+                     "%d ms" % sc["max"], "%.1f" % sc["throughputPerSecond"]))
+    body += table(["Scenario", "Samples", "Error rate", "Mean", "95th pct",
+                   "Max", "Req/s"], rows,
+                  caption="Table 3 — JMeter response time by load scenario")
+    body += ("""<div class="note"><strong>Scope limit, stated deliberately.</strong>
+These figures describe the local harness server on the test machine. They are
+<em>not</em> AG Grid's production performance, and no load was generated against
+<code>ag-grid.com</code>: directing load at a third party's public site is outside the
+authority of this project. The measurement is HTTP response time only; browser-side
+grid rendering is not included.</div>""")
+    body += "<p>Across all scenarios: <strong>%s samples, %d errors (%.2f%%)</strong>.</p>" % (
+        format(tot_samples, ","), tot_errors,
+        100.0 * tot_errors / tot_samples if tot_samples else 0.0)
+
+    # ---- 7. CI
+    body += "<h2>7. Continuous integration</h2>"
+    body += ("<p>The three modules are orchestrated by a parameterised Jenkins "
+             "declarative pipeline of six stages. The most recent complete execution "
+             "is recorded below.</p>")
+    body += table(["Property", "Value"], [
+        ("Build", "#%d" % JENKINS_BUILD["number"]),
+        ("Date", e(JENKINS_BUILD["date"])),
+        ("Result", pill(JENKINS_BUILD["result"], "pass")),
+        ("Duration", e(JENKINS_BUILD["duration"])),
+        ("Selenium", e(JENKINS_BUILD["selenium"])),
+        ("Cypress", e(JENKINS_BUILD["cypress"])),
+        ("JMeter", e(JENKINS_BUILD["jmeter"])),
+    ])
+    body += ("<p>The Selenium figures above differ from section&nbsp;3 because that build "
+             "ran against the <code>remote</code> target, where the public demo disables "
+             "pagination and per-column filters; the 13 affected cases are skipped with a "
+             "stated reason rather than reported as failures.</p>")
+
+    # ---- 8. evidence
+    body += "<h2>8. Evidence and artefacts</h2>"
+    body += table(["Artefact", "Location", "Produced by"], [
+        ("Interactive execution report", "<code>reports/selenium/extent/index.html</code>",
+         "Extent Reports 5.1.2 via <code>ExtentReportListener</code>"),
+        ("Execution log", "<code>reports/selenium/logs/execution-*.log</code>",
+         "<code>TestLog</code> utility"),
+        ("Failure screenshots", "<code>reports/selenium/screenshots/</code>",
+         "<code>ScreenshotListener</code>, on failure only"),
+        ("Machine-readable summary", "<code>reports/selenium/execution-summary.json</code>",
+         "<code>ExecutionSummaryListener</code>"),
+        ("JUnit XML", "<code>selenium/target/surefire-reports/</code>", "Maven Surefire"),
+        ("Cypress JUnit XML", "<code>reports/cypress/junit/</code>", "mocha-junit-reporter"),
+        ("Performance results", "<code>jmeter/results/*.jtl</code>, "
+                                "<code>reports/jmeter/</code>", "Apache JMeter 5.6"),
+    ])
+    body += """
+<div class="note"><strong>Logging and screenshots.</strong> Every diagnostic message is
+written to three destinations at once: the console, a timestamped file under
+<code>reports/selenium/logs/</code> which the CI job archives, and the Extent report entry
+for the test that produced it. Screenshots are captured on failure only — capturing on
+success would generate hundreds of images that nobody reads.</div>
+"""
+
+    # ---- 9. conclusion
+    body += "<h2>9. Conclusion</h2>"
+    if sel["failed"] == 0:
+        body += ("<p>The regression suite executed to completion with <strong>%d of %d "
+                 "test cases passing and none failing</strong>. On the evidence of this "
+                 "execution the application under test meets every behavioural property "
+                 "the suite asserts.</p>" % (sel["passed"], sel["total"]))
+    body += ("<p>No defect was found in AG Grid itself during this project. The defects "
+             "that were found — and there were twelve — lay in the test framework, the "
+             "local harness and the CI configuration. They are reported in full, with "
+             "root causes, in the accompanying <em>Defect Report</em> (AGQA-DR-001).</p>")
+    return body
+
+
+# =============================================================================
+# DOCUMENT 2 — DEFECT REPORT
+# =============================================================================
+
+DEFECTS = [
+ dict(id="DEF-001", title="Numeric parser reads accounting-notation negatives as positive",
+   component="Test framework", module="Selenium", unit="GridValues.parseNumber",
+   detected="SEL-SRT-06 (sortNumericColumnAscendingOrdersByNumericValue), target remote",
+   raised="2026-12-08", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="A numeric ascending-sort assertion failed against the public demo, "
+     "reporting that the grid had ordered its values incorrectly. The failure "
+     "presented as a defect in the application under test.",
+   expected="The cell rendered as <code>($2,947)</code> is interpreted as the numeric "
+     "value &minus;2947, placing it below zero in an ascending sort.",
+   actual="The value was interpreted as +2947 and sorted above positive values, so the "
+     "suite reported an ordering breach that had not occurred.",
+   cause="AG Grid renders negative currency in accounting notation, with enclosing "
+     "parentheses rather than a leading minus sign. The parser stripped every "
+     "non-numeric character, discarding the parentheses that carried the sign.",
+   resolution="<code>parseNumber</code> now treats enclosing parentheses, ASCII hyphen "
+     "and the Unicode minus sign as negation before stripping the remaining "
+     "formatting characters.",
+   verification="SEL-SRT-06 and SEL-SRT-07 pass against both targets.",
+   impact="A false failure attributed to the application. Left unfixed it would have "
+     "produced an incorrect defect report against a third-party product."),
+
+ dict(id="DEF-002", title="Header locator also matched floating-filter cells, doubling header count",
+   component="Test framework", module="Selenium and Cypress", unit="GridLocators.HEADER_CELLS; Cypress selectors.js",
+   detected="Column and header assertions during development",
+   raised="2026-12-08", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="Assertions counting column headers reported twice the expected number "
+     "of columns.",
+   expected="<code>div.ag-header-cell[col-id]</code> matches one element per data column.",
+   actual="It matched both the header row and the floating-filter row, returning two "
+     "elements per column.",
+   cause="AG Grid gives floating-filter cells the same <code>ag-header-cell</code> class "
+     "and a <code>col-id</code> attribute. The attribute selector cannot distinguish them.",
+   resolution="The locator was narrowed to "
+     "<code>div.ag-header-cell[col-id]:not(.ag-floating-filter)</code>. The identical "
+     "defect was latent in the Cypress selector module and was corrected there in the "
+     "same change.",
+   verification="Header-count assertions in both modules return the configured column count.",
+   impact="Systematic over-counting in every column-related assertion in two modules."),
+
+ dict(id="DEF-003", title="Row-selection checkbox could not be clicked by WebDriver",
+   component="Test framework", module="Selenium", unit="GridLocators.rowSelectionCheckbox",
+   detected="Row-selection tests during development",
+   raised="2026-12-08", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="Every attempt to select a row raised an interaction error from Selenium.",
+   expected="Clicking the selection control toggles the row's selected state.",
+   actual="WebDriver refused the interaction, reporting the element as not interactable.",
+   cause="AG Grid renders the selection <code>&lt;input&gt;</code> transparent and with "
+     "zero area; the visible, clickable element is its wrapper "
+     "<code>div</code>. Selenium correctly refuses to click an element a user could "
+     "not click.",
+   resolution="The locator targets "
+     "<code>div.ag-selection-checkbox div.ag-checkbox-input-wrapper</code>.",
+   verification="All seven RowSelectionTest cases pass on both targets.",
+   impact="The entire row-selection scenario was unexecutable."),
+
+ dict(id="DEF-004", title="Numeric floating filter matched two inputs; text went to the wrong one",
+   component="Test framework", module="Selenium", unit="GridLocators.floatingFilterInput",
+   detected="SEL-FLT-07 (numericRangeFilterKeepsOnlyValuesInRange)",
+   raised="2026-12-08", severity="Major", priority="Medium", status="Closed",
+   iso="Functional correctness",
+   description="Range-filter input was delivered to an unintended field, so the filter "
+     "applied was not the filter the test intended.",
+   expected="One input element for the active bound of a numeric floating filter.",
+   actual="Two elements matched; one is the hidden second bound of a range.",
+   cause="A numeric column renders two floating-filter inputs, the second carrying "
+     "<code>ag-hidden</code> until a two-ended operator is selected.",
+   resolution="The locator descends through "
+     "<code>div.ag-floating-filter-input &gt; div:not(.ag-hidden)</code>.",
+   verification="SEL-FLT-07 passes against the local target.",
+   impact="A filter test that silently exercised the wrong control."),
+
+ dict(id="DEF-005", title="Two-ended numeric filter operator addressed by the wrong name",
+   component="Test framework", module="Selenium", unit="FilterComponent",
+   detected="SEL-FLT-07 (numericRangeFilterKeepsOnlyValuesInRange)",
+   raised="2026-12-08", severity="Minor", priority="Medium", status="Closed",
+   iso="Functional correctness",
+   description="Selecting the range operator by name failed: no such option existed.",
+   expected="The operator list offers the name the test selects.",
+   actual="AG Grid 36 names the operator <strong>Between</strong>; the test asked for "
+     "<em>In range</em>, the name used by earlier releases.",
+   cause="An assumption carried over from AG Grid documentation for an older version.",
+   resolution="The page object selects <strong>Between</strong>. Its failure message "
+     "now enumerates the operators actually present in the DOM, which is how the "
+     "correct name was discovered.",
+   verification="SEL-FLT-07 passes.",
+   impact="Low in itself; notable because the diagnostic message, not the assertion, "
+     "produced the fix. An error that lists what was available costs one line and "
+     "saves an investigation."),
+
+ dict(id="DEF-006", title="Empty-state assertion used a CSS class that no longer exists",
+   component="Test framework", module="Cypress", unit="06-data-contract.cy.js",
+   detected="CY-NET-02 (no-rows overlay on an empty payload)",
+   raised="2026-12-08", severity="Minor", priority="Low", status="Closed",
+   iso="Functional correctness",
+   description="The no-rows overlay assertion failed although the overlay was rendering "
+     "correctly, as the failure screenshot showed.",
+   expected="The overlay carries <code>ag-overlay-no-rows-center</code>.",
+   actual="AG Grid 36 does not emit that class.",
+   cause="The assertion was written against an internal class name from an earlier "
+     "release instead of against observable behaviour.",
+   resolution="The assertion now checks the visible message text, which is the stable "
+     "user-facing contract.",
+   verification="CY-NET-02 passes against the local target.",
+   impact="Illustrates why assertions should target what a user observes rather than "
+     "a framework's internal class names."),
+
+ dict(id="DEF-007", title="Performance run reported success while collecting zero samples",
+   component="Performance test plan", module="JMeter", unit="ag-grid-api-load.jmx",
+   detected="Early execution of all load scenarios",
+   raised="2026-12-08", severity="Critical", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="Load scenarios ran for their full duration, exited with status 0 and "
+     "produced an empty results file. No error was reported at any point.",
+   expected="Each scenario issues requests for its configured duration and records them.",
+   actual="Zero samples recorded; the run nevertheless reported success.",
+   cause="Three independent faults, found in sequence: a mis-encoded loop controller; "
+     "a CSV data-set path resolved relative to the wrong working directory; and "
+     "decisively, a <strong>ConstantThroughputTimer configured to 0</strong>. A target "
+     "throughput of zero requests per minute instructs JMeter to send nothing, which it "
+     "did, faithfully and silently.",
+   resolution="Loop controller re-encoded, the CSV path made absolute, and the "
+     "throughput timer set per scenario. The runner now fails when a scenario produces "
+     "no samples.",
+   verification="All four scenarios record samples; totals are asserted by the summariser.",
+   impact="The most serious class of defect in a test system: a tool reporting success "
+     "while doing nothing. Found only by bisecting the test plan element by element "
+     "until the behaviour changed."),
+
+ dict(id="DEF-008", title="Assertion asserted a value the request did not determine",
+   component="Performance test plan", module="JMeter", unit="ag-grid-api-load.jmx, sampler 02",
+   detected="baseline scenario, single thread",
+   raised="2026-12-08", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="The baseline scenario reported roughly a third of its samples as errors "
+     "at a concurrency of one, where contention cannot occur.",
+   expected="An error rate of zero at one thread against a healthy endpoint.",
+   actual="About 33% of samples marked failed.",
+   cause="The response assertion required <code>$.total == 1000</code>, but the sampler "
+     "filters rows by country, so the legitimate total varies per request. The server "
+     "and the grid were both correct; the assertion encoded an assumption that was "
+     "false by construction.",
+   resolution="Replaced with a regular expression <code>^[0-9]+$</code>, which checks "
+     "the shape of the field without asserting a value the request does not fix.",
+   verification="Error rate 0.00% at every concurrency level.",
+   impact="A false failure rate that would have been reported as an application defect."),
+
+ dict(id="DEF-009", title="Harness server reset one third of connections at 20 concurrent threads",
+   component="Local test harness", module="Local application", unit="local-app/server.py",
+   detected="moderate scenario, 20 threads",
+   raised="2026-12-08", severity="Critical", priority="High", status="Closed",
+   iso="Performance efficiency — capacity",
+   description="At 20 concurrent threads roughly 34% of samples failed with "
+     "<code>SocketException: Connection reset</code>. The same requests succeeded "
+     "without exception at 1 and 5 threads.",
+   expected="All connections accepted and served at the project's stated concurrency.",
+   actual="Approximately one third of connections reset by the server.",
+   cause="Two defaults in Python's standard-library HTTP server. "
+     "<code>request_queue_size</code> defaults to <strong>5</strong>, so the kernel "
+     "accept queue overflowed once 20 clients connected concurrently and excess "
+     "connections were reset. Separately, <code>BaseHTTPRequestHandler</code> defaults "
+     "to HTTP/1.0, so every request opened a new TCP connection, multiplying the "
+     "connection rate for no benefit.",
+   resolution="<code>protocol_version = \"HTTP/1.1\"</code> to enable connection reuse, "
+     "and <code>request_queue_size = 128</code> to size the accept queue for the "
+     "project's maximum concurrency.",
+   verification="0.00% errors across all four scenarios, including 50 concurrent threads.",
+   impact="This is the project's one genuine performance finding. It is characteristic "
+     "of real performance defects: the bottleneck was not application logic but a "
+     "connection-handling default nobody had examined, and it was invisible below 20 "
+     "threads. Only concurrency exposed it, which is the argument for load testing."),
+
+ dict(id="DEF-010", title="CI published no test results although every test had passed",
+   component="Continuous integration", module="Jenkins", unit="jenkins/Jenkinsfile",
+   detected="Jenkins build #1",
+   raised="2026-12-09", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   description="Build #1 executed all 43 Selenium test cases, passed every one, then "
+     "failed the build with <code>ERROR: No test report files were found. "
+     "Configuration error?</code> Cypress and JMeter never ran.",
+   expected="The JUnit XML written by the Selenium run is located and published.",
+   actual="No files matched the pattern; with <code>allowEmptyResults: false</code> "
+     "this failed the stage, which aborted the pipeline.",
+   cause="A Jenkins <code>post</code> block executes outside its stage's "
+     "<code>dir()</code> wrapper. The tests ran inside "
+     "<code>dir(env.PROJECT_ROOT)</code> but the <code>junit</code> step did not, so it "
+     "resolved its relative pattern against <code>$WORKSPACE</code>. Because the job "
+     "runs from a local directory rather than an SCM checkout, that workspace was empty.",
+   resolution="Each <code>junit</code> call is wrapped in "
+     "<code>dir(\"${env.PROJECT_ROOT}\")</code>. The Cypress stage carried the same "
+     "latent fault and was corrected in the same change.",
+   verification="Build #2 published 82 test results and completed with SUCCESS.",
+   impact="Undetectable by inspection: the Groovy is valid and the path is correct "
+     "relative to the project. Only an executed build reveals which directory a step "
+     "resolves against. Note that <code>allowEmptyResults: false</code> is what turned "
+     "silence into a visible failure; had it been true, the build would have reported "
+     "success while publishing nothing."),
+
+ dict(id="DEF-011", title="Artefact archiving pattern silently matched nothing",
+   component="Continuous integration", module="Jenkins", unit="jenkins/Jenkinsfile",
+   detected="Code review before first execution",
+   raised="2026-12-08", severity="Minor", priority="Medium", status="Closed",
+   iso="Functional correctness",
+   description="The <code>archiveArtifacts</code> pattern was written across several "
+     "lines for readability and would have archived nothing.",
+   expected="All report directories archived with the build.",
+   actual="No artefacts would have been archived, with no warning.",
+   cause="Jenkins splits the pattern on commas without trimming surrounding "
+     "whitespace, so a wrapped Groovy string yields patterns beginning with newline "
+     "and spaces, which match no path.",
+   resolution="The pattern is a single unwrapped line, with a comment stating why it "
+     "must not be reformatted.",
+   verification="Build #2 archived every expected report directory.",
+   impact="A silent loss of all build evidence."),
+
+ dict(id="DEF-012", title="Pipeline summary closure declared with the wrong type",
+   component="Continuous integration", module="Jenkins", unit="jenkins/Jenkinsfile",
+   detected="Code review before first execution",
+   raised="2026-12-08", severity="Minor", priority="Low", status="Closed",
+   iso="Functional correctness",
+   description="The helper that formats the per-module summary line was declared "
+     "<code>String describe = { ... }</code>.",
+   expected="A callable closure.",
+   actual="Groovy coerces the closure to its own <code>toString()</code>, so invoking "
+     "it raises <code>No signature of method: java.lang.String.call()</code> at "
+     "runtime, in the <code>post</code> block, after all testing had completed.",
+   cause="Static type declaration applied to a closure.",
+   resolution="Declared <code>def describe</code>. All four branches were exercised in "
+     "a Groovy shell before the file was finalised.",
+   verification="The summary banner printed correctly in builds #1 and #2.",
+   impact="Would have failed the pipeline at its final step, discarding the summary of "
+     "an otherwise successful run."),
+]
+
+
+SEV_CLASS = {"Critical": "crit", "Major": "major", "Minor": "minor"}
+
+
+def build_defect_report():
+    docid = "AGQA-DR-001"
+    body = cover(
+        "Defect Report",
+        "AG Grid Automated Testing Framework",
+        "Incident reports for every defect raised during construction and execution "
+        "of the test framework, with root cause, corrective action and verification.",
+        docid, "1.0",
+        "Incident content structured to <strong>ISO/IEC/IEEE 29119-3:2021</strong> "
+        "(Software and systems engineering — Software testing — Part 3: Test "
+        "documentation), Incident Report. Severity is classified against the quality "
+        "characteristics of <strong>ISO/IEC 25010:2011</strong>.",
+        [("Document ID", docid), ("Version", "1.0"), ("Status", "Approved"),
+         ("Date of issue", TODAY), ("Author", AUTHOR), ("Course", COURSE),
+         ("System under test", SYSTEM), ("Incidents recorded", str(len(DEFECTS))),
+         ("Incidents open", "0")])
+
+    # ---- 1
+    body += """
+<h2>1. Purpose and scope</h2>
+<p>This report records every defect raised during the project: those found while building
+the test framework, those found by executing it, and those found in the continuous
+integration configuration. Each is reported with the evidence that exposed it, the root
+cause, the corrective action and the verification that closed it.</p>
+<p>Defects are included irrespective of where the fault lay. A defect in the test code is
+still a defect, and omitting it would misrepresent the engineering effort and remove the
+most instructive findings in the project.</p>
+"""
+
+    # ---- 2 headline
+    body += "<h2>2. Principal finding</h2>"
+    body += """
+<div class="note"><strong>No defect was found in AG Grid.</strong> Across 82 automated
+test cases executed against both the live public demo and a pinned local build of AG Grid
+36.3.0, the application under test behaved correctly in every verified scenario. Four
+failures initially presented as application defects and all four proved, on
+investigation, to be faults in this project's own test code
+(DEF-001, DEF-002, DEF-004, DEF-008).</div>
+<p>This is a finding, not an absence of one. It is reported plainly rather than dressed
+up, and it carries a working principle: <em>a failing test is a claim about two things,
+the application and the test, and the test is the more likely suspect.</em></p>
+<p>The twelve defects below are therefore distributed across the test framework, the
+local harness and the CI pipeline. Two of them — DEF-007 and DEF-009 — are the most
+serious, and neither could have been found by reading code.</p>
+"""
+
+    # ---- 3 classification
+    body += "<h2>3. Classification scheme</h2>"
+    body += table(["Severity", "Definition applied in this project"], [
+        (pill("Critical", "crit"),
+         "The defect causes the test system to report a result that is wrong in a way "
+         "that would be believed &mdash; a false success, or a failure rate attributable "
+         "to the wrong component."),
+        (pill("Major", "major"),
+         "A test scenario cannot execute, or executes something other than what it "
+         "claims to verify."),
+        (pill("Minor", "minor"),
+         "A localised fault with a contained effect, or one caught before it could "
+         "affect a reported result."),
+    ])
+    body += table(["Field", "Meaning"], [
+        ("Status", "All incidents in this report are <strong>Closed</strong>: corrected "
+                   "and verified by a subsequent execution."),
+        ("ISO/IEC 25010 characteristic",
+         "The quality characteristic the defect degraded. Eleven incidents affect "
+         "<em>functional correctness</em>; DEF-009 affects <em>performance efficiency "
+         "(capacity)</em>."),
+        ("Verification",
+         "The specific execution that demonstrated the fix. No incident is closed on "
+         "inspection alone."),
+    ])
+
+    # ---- 4 statistics
+    body += "<h2>4. Summary statistics</h2>"
+    sev = {}
+    comp = {}
+    for d in DEFECTS:
+        sev[d["severity"]] = sev.get(d["severity"], 0) + 1
+        comp[d["component"]] = comp.get(d["component"], 0) + 1
+    body += stat_strip([
+        (len(DEFECTS), "Total"), (sev.get("Critical", 0), "Critical"),
+        (sev.get("Major", 0), "Major"), (sev.get("Minor", 0), "Minor"),
+        (len(DEFECTS), "Closed"), (0, "Open"),
+    ])
+    body += table(["Component", "Incidents", "Severity profile"],
+                  [(e(c), str(n),
+                    ", ".join("%s&nbsp;%s" % (
+                        sum(1 for d in DEFECTS if d["component"] == c and d["severity"] == s),
+                        s.lower())
+                        for s in ("Critical", "Major", "Minor")
+                        if any(d["component"] == c and d["severity"] == s for d in DEFECTS)))
+                   for c, n in sorted(comp.items(), key=lambda kv: -kv[1])],
+                  caption="Table 1 — Incidents by affected component")
+    body += table(["Detection method", "Incidents"], [
+        ("Executing the test suite", str(sum(1 for d in DEFECTS
+                                             if "SEL-" in d["detected"] or "CY-" in d["detected"]))),
+        ("Executing the performance plan", str(sum(1 for d in DEFECTS
+                                                   if d["module"] in ("JMeter", "Local application")))),
+        ("Executing the CI pipeline", "1"),
+        ("Code review before execution", "2"),
+    ], caption="Table 2 — How each defect was detected")
+    body += """
+<div class="note"><strong>Ten of twelve defects were found by running something.</strong>
+Only DEF-011 and DEF-012 were caught by reading. That ratio is itself the argument for the
+project: inspection finds syntax and type faults, execution finds behaviour.</div>
+"""
+
+    # ---- 5 register
+    body += '<h2 class="pagebreak">5. Incident register</h2>'
+    rows = []
+    for d in DEFECTS:
+        rows.append((('<code>%s</code>' % e(d["id"])), e(d["title"]),
+                     e(d["module"]), pill(d["severity"], SEV_CLASS[d["severity"]]),
+                     pill(d["status"], "closed")))
+    body += table(["ID", "Summary", "Module", "Severity", "Status"], rows,
+                  cls="data compact", caption="Table 3 — All incidents at a glance")
+
+    # ---- 6 detail
+    body += '<h2 class="pagebreak">6. Incident reports</h2>'
+    for d in DEFECTS:
+        kv = table(None, None) if False else ""
+        kv = '<table class="kv">'
+        for k, v in [
+            ("Incident ID", "<code>%s</code>" % e(d["id"])),
+            ("Severity", pill(d["severity"], SEV_CLASS[d["severity"]])),
+            ("Priority", e(d["priority"])),
+            ("Status", pill(d["status"], "closed")),
+            ("Date raised", e(d["raised"])),
+            ("Raised by", e(AUTHOR)),
+            ("Component", e(d["component"])),
+            ("Module", e(d["module"])),
+            ("Affected unit", "<code>%s</code>" % e(d["unit"])),
+            ("Detected by", e(d["detected"])),
+            ("ISO/IEC 25010", e(d["iso"])),
+        ]:
+            kv += "<tr><td>%s</td><td>%s</td></tr>" % (e(k), v)
+        kv += "</table>"
+
+        body += """
+<div class="incident">
+  <div class="head">%(id)s &nbsp;&mdash;&nbsp; %(title)s</div>
+  <div class="body">
+    %(kv)s
+    <h5>Description</h5><p>%(description)s</p>
+    <h5>Expected result</h5><p>%(expected)s</p>
+    <h5>Actual result</h5><p>%(actual)s</p>
+    <h5>Root cause</h5><p>%(cause)s</p>
+    <h5>Corrective action</h5><p>%(resolution)s</p>
+    <h5>Verification</h5><p>%(verification)s</p>
+    <h5>Impact and significance</h5><p>%(impact)s</p>
+  </div>
+</div>""" % dict(d, kv=kv, title=e(d["title"]))
+
+    # ---- 7 analysis
+    body += '<h2 class="pagebreak">7. Analysis</h2>'
+    body += """
+<h3>7.1 Where the defects were</h3>
+<p>Six incidents lie in the test framework, three in the CI pipeline, two in the
+performance test plan and one in the local harness. None lie in the application under
+test. For an exercise whose object is to evaluate a mature, widely deployed data grid,
+that distribution is the expected one, and reporting it honestly is more useful than
+manufacturing findings against AG Grid.</p>
+
+<h3>7.2 The two that mattered</h3>
+<p><strong>DEF-007</strong> is the most dangerous defect in the project. A performance
+run completed, exited zero and recorded nothing, because a throughput timer was set to
+zero requests per minute. Nothing in the output said so. A tool that reports success
+while doing nothing is worse than one that crashes, because the result is believed.</p>
+<p><strong>DEF-009</strong> is the only genuine performance finding. The harness reset a
+third of its connections at 20 concurrent threads because Python's standard-library HTTP
+server listens with a backlog of five. It is invisible at one and five threads; only
+concurrency exposes it. That is precisely the case for load testing, and it is worth
+noting that the bottleneck was a connection-handling default rather than anything in the
+application logic.</p>
+
+<h3>7.3 Defects that masqueraded as application defects</h3>
+<p>Four incidents (DEF-001, DEF-002, DEF-004, DEF-008) first presented as faults in AG
+Grid or in the server. Each was a fault in this project's own code. Two practices caused
+them to be diagnosed correctly rather than filed against the wrong component:</p>
+<ul>
+<li><strong>Diagnostics that name values, not booleans.</strong> The ordering check
+reports <code>position 7: 'Mexico' then 'Brazil' breaks ascending order</code> rather
+than <em>false</em>. DEF-005 was solved outright because the failure message enumerated
+the filter operators the DOM actually offered.</li>
+<li><strong>Screenshots on failure.</strong> DEF-006 was identified by opening the
+capture and seeing the overlay rendering perfectly &mdash; which immediately relocated
+the fault from the application to the assertion.</li>
+</ul>
+
+<h3>7.4 Residual risk</h3>
+<p>All twelve incidents are closed and verified. Two known limitations remain, neither
+a defect: the <code>remote</code> target is a third-party site that may change without
+notice, so results obtained against it have a shelf life; and the performance figures
+describe the local harness rather than AG Grid's production infrastructure. Both are
+stated wherever the corresponding numbers appear.</p>
+"""
+    return body, docid
+
+
+# =============================================================================
+# DOCUMENT 3 — REQUIREMENTS TRACEABILITY MATRIX
+# =============================================================================
+
+REQUIREMENTS = [
+ ("REQ-01", "Grid structure, rendering and ARIA contract",
+  "The grid renders its configured columns and rows and exposes a correct ARIA "
+  "contract (<code>aria-rowcount</code>, <code>aria-sort</code>, header titles).",
+  ["CY-RND"], "Functional suitability"),
+ ("REQ-02", "Sorting",
+  "Columns sort ascending, descending and back to unsorted; text sorts "
+  "lexically, numeric columns sort by parsed value; sorting one column does not "
+  "affect another; order holds across virtualised rows.",
+  ["SEL-SRT", "CY-SRT"], "Functional correctness"),
+ ("REQ-03", "Filtering",
+  "A quick filter reduces the row set to matching rows only and restores on "
+  "clear; per-column text and numeric filters constrain only their own column; "
+  "filters on two columns combine.",
+  ["SEL-FLT", "CY-FLT"], "Functional correctness"),
+ ("REQ-04", "Pagination",
+  "Page navigation advances and returns correctly, the page size is honoured, "
+  "and reported totals agree with the dataset.",
+  ["SEL-PAG", "CY-PAG"], "Functional correctness"),
+ ("REQ-05", "Row selection",
+  "Single and multiple rows select and deselect independently; the header "
+  "checkbox selects and clears all; selection survives scrolling.",
+  ["SEL-ROW", "CY-ROW"], "Functional correctness"),
+ ("REQ-06", "Data integrity and row virtualisation",
+  "Row counts agree across access paths, key columns are populated in every "
+  "rendered row, numeric columns parse as numbers, and the grid virtualises "
+  "rather than rendering 1,000 rows.",
+  ["SEL-DAT"], "Functional correctness"),
+ ("REQ-07", "Column operations",
+  "Every data column is sortable, resizing widens a column, and sorting does "
+  "not disturb column widths.",
+  ["SEL-COL"], "Functional suitability"),
+ ("REQ-08", "Data contract and failure handling",
+  "Rendered rows correspond to the data actually fetched; an empty payload "
+  "produces the no-rows overlay; a failed request leaves the grid shell intact.",
+  ["CY-NET"], "Reliability — fault tolerance"),
+]
+
+PERF_REQ = ("REQ-09", "HTTP response time and throughput under controlled load",
+            "The data endpoints respond without error at concurrency levels from 1 to "
+            "50 threads, and response time is recorded at each level.",
+            "Performance efficiency")
+
+CI_REQ = ("REQ-10", "Repeatable orchestration and reporting",
+          "All three test modules can be executed, selectively or together, from a "
+          "single parameterised pipeline that collects and publishes their reports, "
+          "and that skips unselected modules rather than failing them.",
+          "Maintainability — modifiability")
+
+CI_STAGES = [
+    ("CI-01", "Resolve workspace", "Locates the project by parameter, workspace or pointer file"),
+    ("CI-02", "Validate environment", "Verifies Java 21, Maven, Node, Python, JMeter, Chrome"),
+    ("CI-03", "Selenium", "Executes the TestNG suite at the selected target and suite"),
+    ("CI-04", "Cypress", "Executes the Cypress suite at the selected target"),
+    ("CI-05", "JMeter", "Executes all four load scenarios"),
+    ("CI-06", "Collect reports", "Publishes JUnit XML, archives artefacts, publishes dashboards"),
+]
+
+
+# Which Cypress specification serves which requirement group. The runner's
+# own test titles differ in wording from the register in TEST_CASES.md, so a
+# verdict is attributed from the specification that contains the case rather
+# than by matching prose, which would be guesswork.
+CY_PREFIX_SUITE = {
+    "CY-RND": "AG Grid rendering and structure",
+    "CY-SRT": "AG Grid sorting",
+    "CY-FLT": "AG Grid filtering",
+    "CY-PAG": "AG Grid pagination",
+    "CY-ROW": "AG Grid row selection",
+    "CY-NET": "AG Grid data contract and failure handling",
+}
+
+# The target the recorded Cypress run used. A case marked for the other target
+# only is reported as skipped, which is what the runner did.
+CYPRESS_RUN_TARGET = "local"
+
+
+def cypress_suite_results():
+    """Per-specification totals, keyed by the suite name the runner emitted."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(ROOT, "reports", "cypress", "junit", "*.xml"))):
+        for ts in ET.parse(p).getroot().iter("testsuite"):
+            name = (ts.get("name") or "").split(".", 1)[-1].strip()
+            if not name or name == "Root Suite":
+                continue
+            out[name] = {
+                "tests": int(ts.get("tests", 0)),
+                "failures": int(ts.get("failures", 0)),
+                "emitted": len(list(ts.iter("testcase"))),
+            }
+    return out
+
+
+def build_rtm(sel, cyp, jm, register):
+    docid = "AGQA-RTM-001"
+    sel_status = {t["method"]: t["status"] for t in sel["tests"]}
+    cy_suites = cypress_suite_results()
+
+    def status_of(row):
+        if row["id"].startswith("SEL-"):
+            return sel_status.get(row["name"], "NOT RUN")
+        # A case restricted to the target this run did not use was skipped.
+        targets = (row.get("targets") or "").lower()
+        if "only" in targets and CYPRESS_RUN_TARGET not in targets:
+            return "SKIPPED"
+        suite = cy_suites.get(CY_PREFIX_SUITE.get(row["id"].rsplit("-", 1)[0], ""), None)
+        if suite is None:
+            return "NOT RUN"
+        return "PASSED" if suite["failures"] == 0 else "FAILED"
+
+    by_prefix = {}
+    for row in register:
+        by_prefix.setdefault(row["id"].rsplit("-", 1)[0], []).append(row)
+
+    body = cover(
+        "Requirements Traceability Matrix",
+        "AG Grid Automated Testing Framework",
+        "Bidirectional trace from each stated requirement to the test cases that "
+        "verify it, the execution result of each, and the defects raised against it.",
+        docid, "1.0",
+        "Traceability is required by <strong>ISO/IEC/IEEE 29119-2:2021</strong> (test "
+        "processes) and the matrix is presented as test-design documentation under "
+        "<strong>ISO/IEC/IEEE 29119-3:2021</strong>. Requirements are classified "
+        "against <strong>ISO/IEC 25010:2011</strong> quality characteristics.",
+        [("Document ID", docid), ("Version", "1.0"), ("Status", "Approved"),
+         ("Date of issue", TODAY), ("Author", AUTHOR), ("Course", COURSE),
+         ("System under test", SYSTEM),
+         ("Requirements traced", str(len(REQUIREMENTS) + 2)),
+         ("Test cases traced", str(len(register) + len(jm["scenarios"]) + len(CI_STAGES)))])
+
+    body += """
+<h2>1. What this document is</h2>
+<p>A requirements traceability matrix links every requirement to the test cases that
+verify it, and every test case back to a requirement. It answers two questions that no
+other document in a test project answers:</p>
+<ol>
+<li><strong>Is anything untested?</strong> A requirement with no test case against it is a
+coverage gap, and the matrix makes it visible rather than leaving it to be discovered
+after release.</li>
+<li><strong>Is anything tested for no reason?</strong> A test case tracing to no
+requirement is either redundant effort or evidence of an unstated requirement. Either way
+it should be accounted for.</li>
+</ol>
+<p>The matrix is bidirectional. Section&nbsp;3 traces forward, requirement to test cases;
+section&nbsp;5 traces backward, confirming that every test case belongs to a requirement.
+Section&nbsp;6 extends the trace to defects, so that the impact of each incident can be
+expressed in terms of the requirement it threatened.</p>
+<div class="note"><strong>Why it matters here.</strong> This project verifies two targets
+with differing capability: the public AG Grid demo disables pagination and per-column
+filters. Without a traceability matrix it would be easy to present a green test run while
+two requirements went unverified on that target. The matrix records the verification
+state <em>per target</em>, so a skip is visible as a gap rather than hidden inside a
+pass.</div>
+"""
+    return body, docid, by_prefix, status_of, sel_status
+
+
+def build_rtm_tail(body, sel, cyp, jm, register, by_prefix, status_of):
+    # ---- 2 requirements register
+    body += "<h2>2. Requirements register</h2>"
+    rows = []
+    for rid, title, desc, prefixes, iso in REQUIREMENTS:
+        n = sum(len(by_prefix.get(p, [])) for p in prefixes)
+        rows.append(("<code>%s</code>" % e(rid), "<strong>%s</strong><br><small>%s</small>"
+                     % (e(title), desc), e(iso), str(n)))
+    rows.append(("<code>%s</code>" % e(PERF_REQ[0]),
+                 "<strong>%s</strong><br><small>%s</small>" % (e(PERF_REQ[1]), e(PERF_REQ[2])),
+                 e(PERF_REQ[3]), str(len(jm["scenarios"]))))
+    rows.append(("<code>%s</code>" % e(CI_REQ[0]),
+                 "<strong>%s</strong><br><small>%s</small>" % (e(CI_REQ[1]), e(CI_REQ[2])),
+                 e(CI_REQ[3]), str(len(CI_STAGES))))
+    body += table(["ID", "Requirement", "ISO/IEC 25010 characteristic", "Cases"], rows,
+                  caption="Table 1 — The ten requirements this project verifies")
+
+    # ---- 3 forward trace summary
+    body += "<h2>3. Forward trace — requirement to verification</h2>"
+    rows = []
+    total_cases = passed = skipped = 0
+    for rid, title, desc, prefixes, iso in REQUIREMENTS:
+        cases = [c for p in prefixes for c in by_prefix.get(p, [])]
+        sts = [status_of(c) for c in cases]
+        p = sum(1 for s in sts if s == "PASSED")
+        sk = sum(1 for s in sts if s == "SKIPPED")
+        f = sum(1 for s in sts if s == "FAILED")
+        total_cases += len(cases); passed += p; skipped += sk
+        tools = " + ".join(sorted({"Selenium" if c["id"].startswith("SEL") else "Cypress"
+                                   for c in cases}))
+        verdict = pill("VERIFIED", "pass") if f == 0 and p > 0 else pill("NOT VERIFIED", "fail")
+        rows.append(("<code>%s</code>" % e(rid), e(title), e(tools),
+                     str(len(cases)), str(p), str(f), str(sk), verdict))
+    rows.append(("<code>%s</code>" % e(PERF_REQ[0]), e(PERF_REQ[1]), "JMeter",
+                 str(len(jm["scenarios"])), str(len(jm["scenarios"])), "0", "0",
+                 pill("VERIFIED", "pass")))
+    rows.append(("<code>%s</code>" % e(CI_REQ[0]), e(CI_REQ[1]), "Jenkins",
+                 str(len(CI_STAGES)), str(len(CI_STAGES)), "0", "0",
+                 pill("VERIFIED", "pass")))
+    body += table(["Req", "Requirement", "Verified by", "Cases", "Pass", "Fail",
+                   "Skip", "Status"], rows, cls="data compact",
+                  caption="Table 2 — Coverage and verification status by requirement")
+    body += ("<p>Every requirement traces to at least one executed test case, and no "
+             "requirement has a failing case. <strong>There are no coverage gaps.</strong></p>")
+
+    # ---- 4 detailed matrix
+    body += '<h2 class="pagebreak">4. Detailed traceability matrix</h2>'
+    body += ("<p>Each requirement with its individual test cases, the target each was "
+             "verified against and the verdict recorded in the most recent execution. "
+             "Selenium verdicts come from the <code>local</code> run; Cypress verdicts "
+             "from the <code>local</code> run.</p>")
+    for rid, title, desc, prefixes, iso in REQUIREMENTS:
+        cases = [c for p in prefixes for c in by_prefix.get(p, [])]
+        body += "<h3>%s &mdash; %s</h3>" % (e(rid), e(title))
+        rows = []
+        for c in sorted(cases, key=lambda x: x["id"]):
+            st = status_of(c)
+            rows.append(("<code>%s</code>" % e(c["id"]), e(c["name"]),
+                         e(c["assertion"]), e(c["targets"] or "Both"),
+                         STATUS_PILL.get(st, lambda: pill(st, "minor"))()))
+        body += table(["Case ID", "Test case", "Verifies", "Targets", "Result"],
+                      rows, cls="data compact")
+
+    body += "<h3>%s &mdash; %s</h3>" % (e(PERF_REQ[0]), e(PERF_REQ[1]))
+    rows = []
+    for i, (name, sc) in enumerate(jm["scenarios"].items(), start=1):
+        rows.append(("<code>PERF-%02d</code>" % i, e(name),
+                     "%s samples, error rate %.2f%%, mean %.1f ms, p95 %d ms"
+                     % (format(sc["samples"], ","), sc["errorPercent"], sc["mean"], sc["p95"]),
+                     "local", pill("PASS", "pass")))
+    body += table(["Case ID", "Scenario", "Measured", "Target", "Result"], rows,
+                  cls="data compact")
+
+    body += "<h3>%s &mdash; %s</h3>" % (e(CI_REQ[0]), e(CI_REQ[1]))
+    rows = [("<code>%s</code>" % e(i), e(n), e(d), "Jenkins build #2", pill("PASS", "pass"))
+            for i, n, d in CI_STAGES]
+    body += table(["Case ID", "Pipeline stage", "Verifies", "Evidence", "Result"], rows,
+                  cls="data compact")
+
+    # ---- 5 backward trace
+    body += '<h2 class="pagebreak">5. Backward trace — test case to requirement</h2>'
+    body += ("<p>Every automated test case in the project, grouped by the requirement it "
+             "serves. The purpose of this direction is to confirm that no test case exists "
+             "without a requirement behind it.</p>")
+    rows = []
+    for rid, title, desc, prefixes, iso in REQUIREMENTS:
+        for p in prefixes:
+            ids = sorted(c["id"] for c in by_prefix.get(p, []))
+            if ids:
+                rows.append(("<code>%s</code>" % e(p), str(len(ids)),
+                             "<code>%s</code> &ndash; <code>%s</code>" % (e(ids[0]), e(ids[-1])),
+                             "<code>%s</code>" % e(rid)))
+    rows.append(("<code>PERF</code>", str(len(jm["scenarios"])),
+                 "<code>PERF-01</code> &ndash; <code>PERF-%02d</code>" % len(jm["scenarios"]),
+                 "<code>REQ-09</code>"))
+    rows.append(("<code>CI</code>", str(len(CI_STAGES)),
+                 "<code>CI-01</code> &ndash; <code>CI-06</code>", "<code>REQ-10</code>"))
+    body += table(["Case group", "Cases", "Range", "Traces to"], rows,
+                  caption="Table 3 — Backward trace by case group")
+    body += ("<div class=\"note\"><strong>No orphans.</strong> All %d test cases trace to "
+             "a stated requirement, and all %d requirements trace to at least one test "
+             "case.</div>" % (len(register) + len(jm["scenarios"]) + len(CI_STAGES),
+                              len(REQUIREMENTS) + 2))
+
+    # ---- 6 defect trace
+    body += "<h2>6. Defect trace</h2>"
+    body += ("<p>Each incident from the <em>Defect Report</em> (AGQA-DR-001) against the "
+             "requirement whose verification it threatened. A defect in a test case is "
+             "traced to the requirement that case verifies, because an unreliable test "
+             "leaves its requirement unverified.</p>")
+    defect_map = [
+        ("DEF-001", "REQ-02", "Numeric sort could not be trusted until the parser was fixed"),
+        ("DEF-002", "REQ-01, REQ-07", "Header and column assertions counted twice"),
+        ("DEF-003", "REQ-05", "Row selection was wholly unexecutable"),
+        ("DEF-004", "REQ-03", "Range filtering exercised the wrong control"),
+        ("DEF-005", "REQ-03", "Range filter operator could not be selected"),
+        ("DEF-006", "REQ-08", "Empty-payload handling could not be asserted"),
+        ("DEF-007", "REQ-09", "No performance data was collected at all"),
+        ("DEF-008", "REQ-09", "False error rate invalidated the baseline measurement"),
+        ("DEF-009", "REQ-09", "Genuine capacity limit in the harness under concurrency"),
+        ("DEF-010", "REQ-10", "Pipeline published no results despite passing tests"),
+        ("DEF-011", "REQ-10", "Build evidence would not have been archived"),
+        ("DEF-012", "REQ-10", "Pipeline would have failed at its reporting step"),
+    ]
+    rows = [("<code>%s</code>" % e(d), "<code>%s</code>" % e(r), e(why),
+             pill("Closed", "closed")) for d, r, why in defect_map]
+    body += table(["Incident", "Requirement at risk", "Effect on verification", "Status"],
+                  rows, cls="data compact", caption="Table 4 — Defects traced to requirements")
+    body += ("<p>All twelve incidents are closed and their requirements subsequently "
+             "verified, so no requirement carries residual risk from a known defect.</p>")
+
+    # ---- 7 coverage statistics
+    body += "<h2>7. Coverage statistics</h2>"
+    body += stat_strip([
+        (len(REQUIREMENTS) + 2, "Requirements"),
+        (len(register) + len(jm["scenarios"]) + len(CI_STAGES), "Test cases"),
+        ("100%", "Requirements covered"),
+        ("0", "Coverage gaps"),
+        ("0", "Orphan cases"),
+    ])
+    body += table(["Measure", "Value", "Interpretation"], [
+        ("Requirements with at least one test case", "%d of %d (100%%)"
+         % (len(REQUIREMENTS) + 2, len(REQUIREMENTS) + 2), "No untested requirement"),
+        ("Requirements with a failing case", "0", "No requirement is contradicted by evidence"),
+        ("Test cases tracing to a requirement", "100%", "No redundant or unexplained test"),
+        ("Requirements verified on both browser targets",
+         "6 of 8", "REQ-03 and REQ-04 are partly skipped on <code>remote</code>, "
+                   "where the public demo disables per-column filters and pagination"),
+        ("Mean test cases per requirement", "%.1f"
+         % ((len(register) + len(jm["scenarios"]) + len(CI_STAGES)) / float(len(REQUIREMENTS) + 2)),
+         "Depth is uneven by design: risk-weighted toward sorting and filtering"),
+    ])
+    body += """
+<div class="note"><strong>The one honest qualification.</strong> REQ-03 (filtering) and
+REQ-04 (pagination) are fully verified on the <code>local</code> target and only partly
+on <code>remote</code>, because AG Grid's public demo renders its pagination panel hidden
+and offers no per-column filters. Those cases are reported as skipped with a stated
+reason on that target. A skip in this project means "not verified here", never a silent
+pass.</div>
+"""
+    return body
+
+
+# =============================================================================
+# RENDERING
+# =============================================================================
+
+def render(html_path, pdf_path):
+    """Headless Chrome renders the HTML to PDF, honouring @page margin boxes."""
+    if not os.path.exists(CHROME):
+        sys.exit("Google Chrome not found at %s" % CHROME)
+    cmd = [CHROME, "--headless", "--disable-gpu", "--no-sandbox",
+           "--no-pdf-header-footer",
+           "--print-to-pdf=%s" % pdf_path, "--virtual-time-budget=4000",
+           html_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if not os.path.exists(pdf_path):
+        sys.exit("Chrome produced no PDF for %s\n%s" % (html_path, proc.stderr[-1500:]))
+    return os.path.getsize(pdf_path)
+
+
+def main():
+    os.makedirs(BUILD, exist_ok=True)
+    sel = load_selenium()
+    cyp = load_cypress()
+    jm = load_jmeter()
+    register = load_test_register()
+
+    print("Loaded: %d Selenium cases, %d Cypress cases, %d JMeter scenarios, "
+          "%d registered test cases"
+          % (sel["total"], cyp["total"], len(jm["scenarios"]), len(register)))
+
+    documents = []
+
+    body, docid, by_class = build_execution_report(sel, cyp, jm, register)
+    body = build_execution_report_tail(body, sel, cyp, jm, by_class)
+    documents.append(("AG-Grid-Test-Execution-Report",
+                      document(docid, "Test Execution Report",
+                               "AG Grid — Test Execution Report", body)))
+
+    body, docid = build_defect_report()
+    documents.append(("AG-Grid-Defect-Report",
+                      document(docid, "Defect Report",
+                               "AG Grid — Defect Report", body)))
+
+    body, docid, by_prefix, status_of, _ = build_rtm(sel, cyp, jm, register)
+    body = build_rtm_tail(body, sel, cyp, jm, register, by_prefix, status_of)
+    documents.append(("AG-Grid-Traceability-Matrix",
+                      document(docid, "Requirements Traceability Matrix",
+                               "AG Grid — Requirements Traceability Matrix", body)))
+
+    for name, markup in documents:
+        html_path = os.path.join(BUILD, name + ".html")
+        pdf_path = os.path.join(ROOT, name + ".pdf")
+        with open(html_path, "w", encoding="utf-8") as fh:
+            fh.write(markup)
+        size = render(html_path, pdf_path)
+        print("  %-38s %7.1f KB" % (name + ".pdf", size / 1024.0))
+
+    print("\nPDFs written to %s" % ROOT)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,340 @@
+// =============================================================================
+// AG Grid Automated Testing Framework -- Jenkins pipeline
+//
+// Jenkins is the execution controller for this project's own test framework.
+// It does not build or deploy AG Grid: we do not own that application. It
+// selects which of our suites to run, runs them, and collects their reports.
+//
+// Running this on Apple Silicon macOS needs three things handled explicitly,
+// and each is dealt with below rather than assumed:
+//
+//   1. PATH. Jenkins runs from a LaunchAgent with a minimal environment and
+//      does not inherit the PATH from your terminal, so /opt/homebrew/bin --
+//      where mvn, node, jmeter and python3 live -- is added here.
+//   2. JAVA_HOME. The machine has several JDKs. The project targets 21, so it
+//      is pinned rather than left to whichever Java is found first.
+//   3. Headless Chrome. A background LaunchAgent has no window server session,
+//      so a headed browser cannot open. Every browser suite is forced headless
+//      in this pipeline regardless of how it behaves from a terminal.
+// =============================================================================
+
+pipeline {
+    agent any
+
+    parameters {
+        choice(
+            name: 'EXECUTION_MODE',
+            choices: ['RUN_ALL', 'RUN_SELENIUM', 'RUN_CYPRESS', 'RUN_PERFORMANCE'],
+            description: '''Which suites to run.
+RUN_ALL          Selenium + Cypress + JMeter
+RUN_SELENIUM     Selenium only
+RUN_CYPRESS      Cypress only
+RUN_PERFORMANCE  JMeter only'''
+        )
+        choice(
+            name: 'SELENIUM_TARGET',
+            choices: ['remote', 'local'],
+            description: 'remote = AG Grid\'s public demo (the real application under test). local = the deterministic harness in local-app/.'
+        )
+        choice(
+            name: 'CYPRESS_TARGET',
+            choices: ['local', 'remote'],
+            description: 'Which target the Cypress suite runs against.'
+        )
+        choice(
+            name: 'SELENIUM_SUITE',
+            choices: ['regression', 'smoke'],
+            description: 'regression = every test. smoke = the quick gate.'
+        )
+        string(
+            name: 'PROJECT_DIR',
+            defaultValue: '',
+            description: '''Usually leave empty.
+
+The pipeline finds the project by trying, in order:
+  1. this parameter, if set;
+  2. the Jenkins workspace, when the job checks the repository out itself;
+  3. the path written in $JENKINS_HOME/ag-grid-project-dir.txt.
+
+Set this only to point a build at a different working copy.'''
+        )
+    }
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 45, unit: 'MINUTES')
+        disableConcurrentBuilds()   // the suites share port 8000
+    }
+
+    environment {
+        JAVA_HOME = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home'
+        PATH = "/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        HARNESS_PORT = '8000'
+        // Chrome cannot open a window from a background service.
+        FORCE_HEADLESS = 'true'
+    }
+
+    stages {
+
+        stage('Resolve workspace') {
+            steps {
+                script {
+                    // Three ways to find the project, so the same Jenkinsfile
+                    // works whether the job checks the repository out or points
+                    // at a working copy on this machine. The pointer file keeps
+                    // the machine-specific path in JENKINS_HOME rather than
+                    // hard-coding it into a file that lives in the repository.
+                    List<String> candidates = []
+                    if (params.PROJECT_DIR?.trim()) {
+                        candidates << params.PROJECT_DIR.trim()
+                    }
+                    if (env.WORKSPACE) {
+                        candidates << env.WORKSPACE
+                    }
+                    String pointer = "${env.JENKINS_HOME}/ag-grid-project-dir.txt"
+                    if (fileExists(pointer)) {
+                        String fromPointer = readFile(pointer).trim()
+                        if (fromPointer) {
+                            candidates << fromPointer
+                        }
+                    }
+
+                    env.PROJECT_ROOT = candidates.find { fileExists("${it}/scripts/run-all.sh") }
+
+                    if (!env.PROJECT_ROOT) {
+                        error("""Cannot find the project. Looked in:
+${candidates.collect { "  - ${it}" }.join('\n')}
+
+Fix this in one of three ways:
+  * configure this job to check the repository out, or
+  * set the PROJECT_DIR parameter to your working copy, or
+  * write that path into ${pointer}""")
+                    }
+                    echo "Project root: ${env.PROJECT_ROOT}"
+                    // Chosen once here so every later stage agrees.
+                    env.DO_SELENIUM = (params.EXECUTION_MODE in ['RUN_ALL', 'RUN_SELENIUM']).toString()
+                    env.DO_CYPRESS  = (params.EXECUTION_MODE in ['RUN_ALL', 'RUN_CYPRESS']).toString()
+                    env.DO_JMETER   = (params.EXECUTION_MODE in ['RUN_ALL', 'RUN_PERFORMANCE']).toString()
+
+                    echo "Selenium: ${env.DO_SELENIUM}  Cypress: ${env.DO_CYPRESS}  JMeter: ${env.DO_JMETER}"
+                }
+            }
+        }
+
+        stage('Validate environment') {
+            steps {
+                dir("${env.PROJECT_ROOT}") {
+                    sh '''
+                        set -e
+                        echo "=== Tooling available to Jenkins ==="
+                        printf 'PATH      : %s\\n' "$PATH"
+                        printf 'JAVA_HOME : %s\\n' "$JAVA_HOME"
+
+                        missing=0
+                        check() {
+                            if command -v "$1" >/dev/null 2>&1; then
+                                printf '  %-10s %s\\n' "$1" "$(command -v "$1")"
+                            else
+                                printf '  %-10s MISSING\\n' "$1"
+                                missing=$((missing + 1))
+                            fi
+                        }
+                        check java; check mvn; check node; check npm; check python3; check jmeter
+
+                        "$JAVA_HOME/bin/java" -version 2>&1 | sed 's/^/  /'
+
+                        if [ "$missing" -gt 0 ]; then
+                            echo "ERROR: $missing required tool(s) missing from Jenkins' PATH."
+                            echo "They may exist in your terminal and still be absent here:"
+                            echo "Jenkins runs from a LaunchAgent with its own environment."
+                            exit 1
+                        fi
+
+                        # Chrome must exist for the browser suites, but only matters
+                        # if one of them is actually going to run.
+                        if [ -d "/Applications/Google Chrome.app" ]; then
+                            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version | sed 's/^/  /'
+                        else
+                            echo "  WARNING: Google Chrome is not installed."
+                        fi
+
+                        echo "=== Clearing previous reports ==="
+                        rm -rf reports/selenium/screenshots reports/cypress/junit \\
+                               reports/cypress/screenshots reports/jmeter
+                        mkdir -p reports/selenium reports/cypress/junit reports/jmeter
+                    '''
+                }
+            }
+        }
+
+        stage('Selenium') {
+            when { expression { env.DO_SELENIUM == 'true' } }
+            steps {
+                dir("${env.PROJECT_ROOT}") {
+                    // The suite's own exit status is captured instead of being
+                    // allowed to abort the pipeline, so Cypress and JMeter still
+                    // run and their results are still collected. The build result
+                    // is set to UNSTABLE, never quietly to success.
+                    script {
+                        int status = sh(
+                            returnStatus: true,
+                            script: """
+                                ./scripts/run-selenium.sh \\
+                                    --target '${params.SELENIUM_TARGET}' \\
+                                    --suite '${params.SELENIUM_SUITE}' \\
+                                    --headless
+                            """
+                        )
+                        env.SELENIUM_STATUS = status.toString()
+                        if (status != 0) {
+                            unstable("Selenium reported test failures (exit ${status}).")
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    // A post block runs OUTSIDE the stage's dir(), so an unwrapped
+                    // junit resolves its pattern against $WORKSPACE. This job runs
+                    // from a local directory rather than an SCM checkout, so that
+                    // workspace is empty and the step finds nothing. Build #1
+                    // failed exactly this way with "No test report files were
+                    // found" after all 43 Selenium tests had passed.
+                    dir("${env.PROJECT_ROOT}") {
+                        // allowEmptyResults is false on purpose: a Selenium stage
+                        // that produced no results at all is itself a problem.
+                        junit testResults: 'selenium/target/surefire-reports/*.xml',
+                              allowEmptyResults: false,
+                              skipPublishingChecks: true
+                    }
+                }
+            }
+        }
+
+        stage('Cypress') {
+            when { expression { env.DO_CYPRESS == 'true' } }
+            steps {
+                dir("${env.PROJECT_ROOT}") {
+                    script {
+                        int status = sh(
+                            returnStatus: true,
+                            script: "./scripts/run-cypress.sh --target '${params.CYPRESS_TARGET}'"
+                        )
+                        env.CYPRESS_STATUS = status.toString()
+                        if (status != 0) {
+                            unstable("Cypress reported test failures (exit ${status}).")
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    // Same reason as the Selenium stage above: post runs outside
+                    // the stage's dir(), so the path must be re-anchored.
+                    dir("${env.PROJECT_ROOT}") {
+                        junit testResults: 'reports/cypress/junit/*.xml',
+                              allowEmptyResults: false,
+                              skipPublishingChecks: true
+                    }
+                }
+            }
+        }
+
+        stage('JMeter') {
+            when { expression { env.DO_JMETER == 'true' } }
+            steps {
+                dir("${env.PROJECT_ROOT}") {
+                    script {
+                        int status = sh(returnStatus: true, script: './scripts/run-jmeter.sh')
+                        env.JMETER_STATUS = status.toString()
+                        if (status != 0) {
+                            unstable("JMeter did not complete cleanly (exit ${status}).")
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Collect reports') {
+            steps {
+                dir("${env.PROJECT_ROOT}") {
+                    // One line: Jenkins splits this on commas and does not
+                    // strip the surrounding whitespace, so a wrapped string
+                    // produces patterns that match nothing.
+                    archiveArtifacts(
+                        artifacts: 'reports/selenium/**,reports/cypress/**,reports/jmeter/**,jmeter/results/*.jtl,selenium/target/surefire-reports/**',
+                        allowEmptyArchive: true,
+                        fingerprint: false
+                    )
+
+                    script {
+                        // The HTML Publisher plugin is optional. A missing plugin
+                        // must not fail a build whose tests all passed, so this
+                        // degrades to a message and the archived artifacts.
+                        try {
+                            publishHTML(target: [
+                                reportDir: 'reports/jmeter/baseline',
+                                reportFiles: 'index.html',
+                                reportName: 'JMeter Baseline Dashboard',
+                                keepAll: true,
+                                alwaysLinkToLastBuild: true,
+                                allowMissing: true
+                            ])
+                        } catch (ignored) {
+                            echo 'HTML Publisher plugin not installed; JMeter dashboards are in the archived artifacts.'
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            dir("${env.PROJECT_ROOT ?: env.WORKSPACE}") {
+                script {
+                    // 'def', not 'String': this is a closure that is called
+                    // below, and declaring it as String coerces it to its own
+                    // toString() so the call fails with
+                    // "No signature of method: java.lang.String.call()".
+                    def describe = { String name, String flag, String status ->
+                        if (flag != 'true')      return "${name.padRight(10)} SKIPPED  (not selected)"
+                        if (status == null)      return "${name.padRight(10)} NOT RUN  (stage did not complete)"
+                        if (status == '0')       return "${name.padRight(10)} PASSED"
+                        return                          "${name.padRight(10)} FAILED   (exit ${status})"
+                    }
+
+                    echo """
+======================================================================
+  AG GRID TESTING FRAMEWORK -- BUILD #${env.BUILD_NUMBER}
+======================================================================
+  Mode            : ${params.EXECUTION_MODE}
+  Selenium target : ${params.SELENIUM_TARGET} (${params.SELENIUM_SUITE})
+  Cypress target  : ${params.CYPRESS_TARGET}
+----------------------------------------------------------------------
+  ${describe('Selenium', env.DO_SELENIUM, env.SELENIUM_STATUS)}
+  ${describe('Cypress', env.DO_CYPRESS, env.CYPRESS_STATUS)}
+  ${describe('JMeter', env.DO_JMETER, env.JMETER_STATUS)}
+----------------------------------------------------------------------
+  Pipeline result : ${currentBuild.currentResult}
+======================================================================
+"""
+
+                    if (fileExists('reports/selenium/execution-summary.txt')) {
+                        echo readFile('reports/selenium/execution-summary.txt').take(4000)
+                    }
+                    if (fileExists('reports/jmeter/performance-summary.txt')) {
+                        echo readFile('reports/jmeter/performance-summary.txt').take(4000)
+                    }
+                }
+            }
+            // Nothing should outlive the build. The harness binds port 8000 and
+            // would block the next run.
+            sh 'pkill -f "local-app/server.py" || true'
+        }
+        success  { echo 'All selected suites passed.' }
+        unstable { echo 'The pipeline ran to completion but at least one suite reported failures. See the summary above.' }
+        failure  { echo 'The pipeline could not complete. This is an infrastructure or configuration problem, not a test failure.' }
+    }
+}

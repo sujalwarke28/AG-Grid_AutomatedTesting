@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AG Grid Local Test Harness</title>
+<!--
+  Local AG Grid harness for the automated testing framework.
+
+  This page is NOT ag-grid.com. It is a deterministic test target built on the
+  genuine AG Grid Community library (v36.3.0, the same version the public demo
+  runs), so the rendered DOM contract is identical and one set of page objects
+  drives both targets.
+
+  It exists because the public demo does not expose every feature the project
+  must test -- most importantly pagination, which the public demo disables in
+  favour of virtual scrolling -- and because performance tests must never be
+  aimed at a third party's website.
+-->
+<script src="vendor/ag-grid-community.min.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, system-ui, sans-serif; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  header { padding: 10px 16px; border-bottom: 1px solid #d5dbe1; background: #f7f9fb; }
+  header h1 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar input[type="text"] { padding: 6px 9px; border: 1px solid #b9c2cc; border-radius: 4px; width: 230px; font-size: 13px; }
+  .toolbar button { padding: 6px 11px; border: 1px solid #b9c2cc; border-radius: 4px; background: #fff; cursor: pointer; font-size: 13px; }
+  .toolbar button:hover { background: #eef2f6; }
+  #selection-count { font-size: 13px; color: #44515e; }
+  #grid { flex: 1 1 auto; min-height: 0; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>AG Grid Local Test Harness &mdash; AG Grid Community 36.3.0</h1>
+    <div class="toolbar">
+      <!-- Stable, purpose-built automation hooks. The AG Grid internals are
+           located by their own documented classes instead. -->
+      <input type="text" id="quick-filter" data-test="quick-filter" placeholder="Quick filter..." aria-label="Quick filter">
+      <button id="clear-filters" data-test="clear-filters" type="button">Clear Filters</button>
+      <button id="clear-sort" data-test="clear-sort" type="button">Clear Sort</button>
+      <button id="select-all" data-test="select-all" type="button">Select All</button>
+      <button id="deselect-all" data-test="deselect-all" type="button">Deselect All</button>
+      <span id="selection-count" data-test="selection-count">Selected: 0</span>
+    </div>
+  </header>
+  <div id="grid"></div>
+</div>
+
+<script>
+  agGrid.ModuleRegistry.registerModules([agGrid.AllCommunityModule]);
+
+  const currency = new Intl.NumberFormat('en-GB', {
+    style: 'currency', currency: 'GBP', maximumFractionDigits: 0
+  });
+
+  const gridOptions = {
+    theme: agGrid.themeQuartz,
+
+    columnDefs: [
+      { field: 'id',          colId: 'id',          headerName: 'ID',           width: 90,  filter: 'agNumberColumnFilter' },
+      { field: 'name',        colId: 'name',        headerName: 'Name',         width: 190, filter: 'agTextColumnFilter' },
+      { field: 'language',    colId: 'language',    headerName: 'Language',     width: 140, filter: 'agTextColumnFilter' },
+      { field: 'country',     colId: 'country',     headerName: 'Country',      width: 170, filter: 'agTextColumnFilter' },
+      { field: 'game',        colId: 'game',        headerName: 'Game Name',    width: 150, filter: 'agTextColumnFilter' },
+      {
+        field: 'bankBalance', colId: 'bankBalance', headerName: 'Bank Balance', width: 160,
+        filter: 'agNumberColumnFilter', type: 'rightAligned',
+        valueFormatter: p => (p.value == null ? '' : currency.format(p.value))
+      },
+      { field: 'score',       colId: 'score',       headerName: 'Score',        width: 110, filter: 'agNumberColumnFilter', type: 'rightAligned' }
+    ],
+
+    defaultColDef: {
+      sortable: true,
+      filter: true,
+      resizable: true,
+      // A floating filter row gives every column a directly reachable input,
+      // which is far less brittle to automate than opening a filter popup.
+      floatingFilter: true
+    },
+
+    // Pagination is enabled here precisely because the public demo disables it.
+    pagination: true,
+    paginationPageSize: 100,
+    paginationPageSizeSelector: [25, 50, 100, 200],
+
+    rowSelection: { mode: 'multiRow' },
+
+    // Deterministic row identity, so assertions can target a known row.
+    getRowId: params => String(params.data.id),
+
+    animateRows: false,
+
+    onGridReady: async (event) => {
+      const response = await fetch('data/employees.json');
+      const rows = await response.json();
+      event.api.setGridOption('rowData', rows);
+      // A flag the tests wait on, rather than guessing with a fixed sleep.
+      document.body.setAttribute('data-grid-ready', 'true');
+      document.body.setAttribute('data-row-count', String(rows.length));
+    },
+
+    onSelectionChanged: (event) => {
+      const count = event.api.getSelectedRows().length;
+      const label = document.getElementById('selection-count');
+      label.textContent = 'Selected: ' + count;
+      label.setAttribute('data-count', String(count));
+    }
+  };
+
+  const gridApi = agGrid.createGrid(document.getElementById('grid'), gridOptions);
+
+  document.getElementById('quick-filter').addEventListener('input', (e) => {
+    gridApi.setGridOption('quickFilterText', e.target.value);
+  });
+  document.getElementById('clear-filters').addEventListener('click', () => {
+    gridApi.setFilterModel(null);
+    const quick = document.getElementById('quick-filter');
+    quick.value = '';
+    gridApi.setGridOption('quickFilterText', '');
+  });
+  document.getElementById('clear-sort').addEventListener('click', () => {
+    gridApi.applyColumnState({ defaultState: { sort: null } });
+  });
+  document.getElementById('select-all').addEventListener('click', () => gridApi.selectAll());
+  document.getElementById('deselect-all').addEventListener('click', () => gridApi.deselectAll());
+
+  // Exposed for debugging in the browser console only. No test drives the grid
+  // through this handle: tests must exercise the real user interface.
+  window.__gridApi = gridApi;
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+sortBy,sortDir,pageSize,country
+name,asc,100,Brazil
+bankBalance,desc,50,India
+country,asc,200,Japan
+score,desc,25,France
+language,asc,100,Germany
+name,desc,50,Canada
+bankBalance,asc,100,Spain
+game,asc,25,Italy
+score,asc,200,Mexico
+country,desc,50,Norway

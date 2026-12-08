@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE suite SYSTEM "https://testng.org/testng-1.0.dtd">
+
+<!--
+  Smoke suite: the fastest answer to "is the grid up and broadly working?".
+  Used to check the environment before a full run, and as the quick Jenkins
+  gate. Covers data integrity and sorting only.
+-->
+<suite name="AG Grid Smoke Suite" verbose="1">
+
+    <listeners>
+        <!-- Order matters. ScreenshotListener runs first so that it has
+             already recorded the screenshot path on the ITestResult by the
+             time ExtentReportListener reads it and embeds the image. -->
+        <listener class-name="com.aggrid.qa.listeners.ScreenshotListener"/>
+        <listener class-name="com.aggrid.qa.listeners.ExtentReportListener"/>
+        <listener class-name="com.aggrid.qa.listeners.ExecutionSummaryListener"/>
+    </listeners>
+
+    <test name="Smoke">
+        <classes>
+            <class name="com.aggrid.qa.tests.DataValidationTest">
+                <methods>
+                    <include name="gridRendersTheExpectedColumns"/>
+                    <include name="reportedRowCountMeetsTheConfiguredMinimum"/>
+                    <include name="keyColumnsHaveValuesInEveryRenderedRow"/>
+                </methods>
+            </class>
+            <class name="com.aggrid.qa.tests.SortingTest">
+                <methods>
+                    <include name="sortTextColumnAscendingOrdersDisplayedValues"/>
+                    <include name="sortTextColumnDescendingOrdersDisplayedValues"/>
+                </methods>
+            </class>
+        </classes>
+    </test>
+</suite>
