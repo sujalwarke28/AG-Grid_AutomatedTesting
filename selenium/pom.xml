@@ -89,6 +89,17 @@
                     <reportsDirectory>${project.build.directory}/surefire-reports</reportsDirectory>
                     <!-- A functional failure must fail the build, never be swallowed. -->
                     <testFailureIgnore>false</testFailureIgnore>
+                    <!-- Nor may a run that verified nothing pass. When the
+                         TestNG suite selects no methods at all (a renamed test
+                         still named in an include, a mistyped class, a stale
+                         suite file), Surefire's own verdict is BUILD SUCCESS
+                         on "Tests run: 0", and the scripts and Jenkins then
+                         report a green run that proved nothing. This is the
+                         same defect as DEF-007 on the performance side, where
+                         a scenario collecting zero samples was reported as a
+                         success; jmeter/summarise.py now refuses an empty .jtl
+                         for the same reason. -->
+                    <failIfNoTests>true</failIfNoTests>
                     <systemPropertyVariables>
                         <target>${target}</target>
                         <headless>${headless}</headless>

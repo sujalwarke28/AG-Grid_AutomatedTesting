@@ -9,9 +9,11 @@
 <suite name="AG Grid Smoke Suite" verbose="1">
 
     <listeners>
-        <!-- Order matters. ScreenshotListener runs first so that it has
-             already recorded the screenshot path on the ITestResult by the
-             time ExtentReportListener reads it and embeds the image. -->
+        <!-- Order is deliberately NOT relied on. TestNG gives no guarantee of
+             the order in which it invokes listeners declared here, whatever
+             order they are written in. The failure screenshot is taken by
+             whichever of ScreenshotListener and ExtentReportListener reaches
+             FailureScreenshot.ensureCaptured first; the other reuses it. -->
         <listener class-name="com.aggrid.qa.listeners.ScreenshotListener"/>
         <listener class-name="com.aggrid.qa.listeners.ExtentReportListener"/>
         <listener class-name="com.aggrid.qa.listeners.ExecutionSummaryListener"/>

@@ -84,7 +84,11 @@ public class ExecutionSummaryListener implements IReporter {
         for (ITestResult result : results) {
             Throwable error = result.getThrowable();
             String detail = error == null ? "" : firstLine(error);
-            Object screenshot = result.getAttribute("screenshot");
+            // Reading the attribute is safe here, unlike in the two per-test
+            // listeners: collect() runs at suite finish, by which point every
+            // onTestFailure has returned and the path is recorded. Nothing is
+            // captured here, so a listener-ordering assumption is not in play.
+            Object screenshot = result.getAttribute(FailureScreenshot.ATTRIBUTE);
             target.add(new Outcome(
                     result.getTestClass().getRealClass().getSimpleName(),
                     result.getMethod().getMethodName(),

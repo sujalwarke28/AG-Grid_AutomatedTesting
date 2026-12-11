@@ -589,7 +589,8 @@ success would generate hundreds of images that nobody reads.</div>
                  "execution the application under test meets every behavioural property "
                  "the suite asserts.</p>" % (sel["passed"], sel["total"]))
     body += ("<p>No defect was found in AG Grid itself during this project. The defects "
-             "that were found — and there were twelve — lay in the test framework, the "
+             "that were found — and there were %s — lay in the test framework, the "
+             % DEFECT_COUNT_WORD +
              "local harness and the CI configuration. They are reported in full, with "
              "root causes, in the accompanying <em>Defect Report</em> (AGQA-DR-001).</p>")
     return body
@@ -605,6 +606,7 @@ DEFECTS = [
    detected="SEL-SRT-06 (sortNumericColumnAscendingOrdersByNumericValue), target remote",
    raised="2026-12-08", severity="Major", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the Selenium suite",
    description="A numeric ascending-sort assertion failed against the public demo, "
      "reporting that the grid had ordered its values incorrectly. The failure "
      "presented as a defect in the application under test.",
@@ -627,6 +629,7 @@ DEFECTS = [
    detected="Column and header assertions during development",
    raised="2026-12-08", severity="Major", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the Selenium suite",
    description="Assertions counting column headers reported twice the expected number "
      "of columns.",
    expected="<code>div.ag-header-cell[col-id]</code> matches one element per data column.",
@@ -646,6 +649,7 @@ DEFECTS = [
    detected="Row-selection tests during development",
    raised="2026-12-08", severity="Major", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the Selenium suite",
    description="Every attempt to select a row raised an interaction error from Selenium.",
    expected="Clicking the selection control toggles the row's selected state.",
    actual="WebDriver refused the interaction, reporting the element as not interactable.",
@@ -663,6 +667,7 @@ DEFECTS = [
    detected="SEL-FLT-07 (numericRangeFilterKeepsOnlyValuesInRange)",
    raised="2026-12-08", severity="Major", priority="Medium", status="Closed",
    iso="Functional correctness",
+   found="Executing the Selenium suite",
    description="Range-filter input was delivered to an unintended field, so the filter "
      "applied was not the filter the test intended.",
    expected="One input element for the active bound of a numeric floating filter.",
@@ -679,6 +684,7 @@ DEFECTS = [
    detected="SEL-FLT-07 (numericRangeFilterKeepsOnlyValuesInRange)",
    raised="2026-12-08", severity="Minor", priority="Medium", status="Closed",
    iso="Functional correctness",
+   found="Executing the Selenium suite",
    description="Selecting the range operator by name failed: no such option existed.",
    expected="The operator list offers the name the test selects.",
    actual="AG Grid 36 names the operator <strong>Between</strong>; the test asked for "
@@ -697,6 +703,7 @@ DEFECTS = [
    detected="CY-NET-02 (no-rows overlay on an empty payload)",
    raised="2026-12-08", severity="Minor", priority="Low", status="Closed",
    iso="Functional correctness",
+   found="Executing the Cypress suite",
    description="The no-rows overlay assertion failed although the overlay was rendering "
      "correctly, as the failure screenshot showed.",
    expected="The overlay carries <code>ag-overlay-no-rows-center</code>.",
@@ -714,6 +721,7 @@ DEFECTS = [
    detected="Early execution of all load scenarios",
    raised="2026-12-08", severity="Critical", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the performance plan",
    description="Load scenarios ran for their full duration, exited with status 0 and "
      "produced an empty results file. No error was reported at any point.",
    expected="Each scenario issues requests for its configured duration and records them.",
@@ -736,6 +744,7 @@ DEFECTS = [
    detected="baseline scenario, single thread",
    raised="2026-12-08", severity="Major", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the performance plan",
    description="The baseline scenario reported roughly a third of its samples as errors "
      "at a concurrency of one, where contention cannot occur.",
    expected="An error rate of zero at one thread against a healthy endpoint.",
@@ -754,6 +763,7 @@ DEFECTS = [
    detected="moderate scenario, 20 threads",
    raised="2026-12-08", severity="Critical", priority="High", status="Closed",
    iso="Performance efficiency — capacity",
+   found="Executing the performance plan",
    description="At 20 concurrent threads roughly 34% of samples failed with "
      "<code>SocketException: Connection reset</code>. The same requests succeeded "
      "without exception at 1 and 5 threads.",
@@ -779,6 +789,7 @@ DEFECTS = [
    detected="Jenkins build #1",
    raised="2026-12-09", severity="Major", priority="High", status="Closed",
    iso="Functional correctness",
+   found="Executing the CI pipeline",
    description="Build #1 executed all 43 Selenium test cases, passed every one, then "
      "failed the build with <code>ERROR: No test report files were found. "
      "Configuration error?</code> Cypress and JMeter never ran.",
@@ -805,6 +816,7 @@ DEFECTS = [
    detected="Code review before first execution",
    raised="2026-12-08", severity="Minor", priority="Medium", status="Closed",
    iso="Functional correctness",
+   found="Code review before execution",
    description="The <code>archiveArtifacts</code> pattern was written across several "
      "lines for readability and would have archived nothing.",
    expected="All report directories archived with the build.",
@@ -822,6 +834,7 @@ DEFECTS = [
    detected="Code review before first execution",
    raised="2026-12-08", severity="Minor", priority="Low", status="Closed",
    iso="Functional correctness",
+   found="Code review before execution",
    description="The helper that formats the per-module summary line was declared "
      "<code>String describe = { ... }</code>.",
    expected="A callable closure.",
@@ -834,10 +847,100 @@ DEFECTS = [
    verification="The summary banner printed correctly in builds #1 and #2.",
    impact="Would have failed the pipeline at its final step, discarding the summary of "
      "an otherwise successful run."),
+
+ dict(id="DEF-013", title="Failure screenshot captured but never embedded in the Extent report",
+   component="Reporting listeners", module="Selenium",
+   unit="ExtentReportListener.java, ScreenshotListener.java",
+   detected="Deliberate failure injected to exercise the failure path",
+   raised="2026-12-12", severity="Major", priority="High", status="Closed",
+   iso="Functional correctness",
+   found="Executing the Selenium suite",
+   description="Every suite passes, so no test had ever failed and the failure path had "
+     "never run. Injecting a deliberately failing test showed the screenshot was written "
+     "to disk but the Extent report was published with the failure, its message and its "
+     "stack trace, and no image at all.",
+   expected="The failure screenshot embedded in the test that produced it, as the "
+     "framework's own documentation stated.",
+   actual="A valid PNG on disk; no image reference anywhere in the report, and not even "
+     "the listener's own fallback message explaining why.",
+   cause="An assumption about framework behaviour. The suite XML declared "
+     "<code>ScreenshotListener</code> before <code>ExtentReportListener</code> and a "
+     "comment asserted that this order guaranteed the screenshot path would be recorded "
+     "on the <code>ITestResult</code> before the report listener read it. <strong>TestNG "
+     "gives no such guarantee</strong> for listeners declared in a suite XML. The report "
+     "listener ran first, found the attribute still unset, and returned from its guard "
+     "clause silently.",
+   resolution="The ordering assumption was removed rather than enforced. The capture now "
+     "lives in one idempotent helper, <code>FailureScreenshot.ensureCaptured</code>: "
+     "whichever listener reaches it first takes the screenshot and the other is handed "
+     "the same path, so neither depends on the other having run and one failure cannot "
+     "produce two images. The misleading suite-XML comments were corrected.",
+   verification="The same injected failure now yields exactly one PNG on disk, one "
+     "<code>&lt;img&gt;</code> in the report, and a relative path that resolves to it. "
+     "Regression (43) and smoke (5) still pass.",
+   impact="A diagnostic that the project documented and did not have. The defect was "
+     "invisible precisely because the suites are green: a code path that only runs on "
+     "failure is never exercised by a passing run, and had a real failure occurred the "
+     "report would have lacked its most useful evidence."),
+
+ dict(id="DEF-014", title="Selenium run that executed no tests was reported as passed",
+   component="Build configuration", module="Selenium",
+   unit="selenium/pom.xml, maven-surefire-plugin",
+   detected="Observed during a verification run, then reproduced deliberately",
+   raised="2026-12-12", severity="Critical", priority="High", status="Closed",
+   iso="Functional correctness",
+   found="Executing the Selenium suite",
+   description="A regression run executed zero tests. Surefire reported "
+     "<code>BUILD SUCCESS</code> on <code>Tests run: 0</code>, the runner printed "
+     "<code>Selenium suite passed</code>, and the script exited 0.",
+   expected="A run that verifies nothing must fail. Zero executed tests is never a pass.",
+   actual="Green at every level: Maven, the runner script, and the pipeline that "
+     "consumes its exit status.",
+   cause="With <code>suiteXmlFiles</code>, Surefire delegates test selection to TestNG "
+     "and does not scan for tests itself. When the suite selects no methods, nothing "
+     "treats that as an error: <code>failIfNoTests</code> was unset, and no downstream "
+     "step checked the executed total.",
+   resolution="<code>&lt;failIfNoTests&gt;true&lt;/failIfNoTests&gt;</code> in the "
+     "Surefire configuration. One setting at the layer that owns the verdict, so it "
+     "protects a direct <code>mvn test</code>, the runner scripts and Jenkins alike.",
+   verification="Reproduced deterministically with a suite naming a method that does not "
+     "exist: before the fix, exit 0 and 'passed'; after it, <code>No tests were "
+     "executed!</code> and exit 1. Regression (43) and smoke (5) still pass.",
+   impact="The same defect as DEF-007 in a different module, and the most serious class "
+     "of fault a test system can have: reporting success while verifying nothing. "
+     "DEF-007 was guarded on the performance side, where the summariser refuses an empty "
+     "results file; the Selenium side had never been given the equivalent check."),
 ]
 
 
 SEV_CLASS = {"Critical": "crit", "Major": "major", "Minor": "minor"}
+
+# Spelled numbers for prose, so sentences that count the register stay in step
+# with it instead of being retyped whenever a defect is added.
+NUMBER_WORD = {
+    1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven",
+    8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
+    13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen",
+}
+DEFECT_COUNT_WORD = NUMBER_WORD.get(len(DEFECTS), str(len(DEFECTS)))
+
+
+def counts(text):
+    """Substitutes the register's counts into prose.
+
+    Plain substitution rather than str.format or %, because these blocks are
+    HTML and must tolerate stray braces and percent signs.
+    """
+    by_execution = sum(1 for d in DEFECTS if d["found"].startswith("Executing"))
+    by_review = len(DEFECTS) - by_execution
+    word = lambda n: NUMBER_WORD.get(n, str(n))
+    for token, value in (
+            ("{defect_count_word}", DEFECT_COUNT_WORD),
+            ("{defect_count_word_cap}", DEFECT_COUNT_WORD.capitalize()),
+            ("{by_execution_cap}", word(by_execution).capitalize()),
+            ("{by_review_cap}", word(by_review).capitalize())):
+        text = text.replace(token, value)
+    return text
 
 
 def build_defect_report():
@@ -871,7 +974,7 @@ most instructive findings in the project.</p>
 
     # ---- 2 headline
     body += "<h2>2. Principal finding</h2>"
-    body += """
+    body += counts("""
 <div class="note"><strong>No defect was found in AG Grid.</strong> Across 82 automated
 test cases executed against both the live public demo and a pinned local build of AG Grid
 36.3.0, the application under test behaved correctly in every verified scenario. Four
@@ -881,10 +984,10 @@ investigation, to be faults in this project's own test code
 <p>This is a finding, not an absence of one. It is reported plainly rather than dressed
 up, and it carries a working principle: <em>a failing test is a claim about two things,
 the application and the test, and the test is the more likely suspect.</em></p>
-<p>The twelve defects below are therefore distributed across the test framework, the
+<p>The {defect_count_word} defects below are therefore distributed across the test framework, the
 local harness and the CI pipeline. Two of them — DEF-007 and DEF-009 — are the most
 serious, and neither could have been found by reading code.</p>
-"""
+""")
 
     # ---- 3 classification
     body += "<h2>3. Classification scheme</h2>"
@@ -933,19 +1036,27 @@ serious, and neither could have been found by reading code.</p>
                         if any(d["component"] == c and d["severity"] == s for d in DEFECTS)))
                    for c, n in sorted(comp.items(), key=lambda kv: -kv[1])],
                   caption="Table 1 — Incidents by affected component")
-    body += table(["Detection method", "Incidents"], [
-        ("Executing the test suite", str(sum(1 for d in DEFECTS
-                                             if "SEL-" in d["detected"] or "CY-" in d["detected"]))),
-        ("Executing the performance plan", str(sum(1 for d in DEFECTS
-                                                   if d["module"] in ("JMeter", "Local application")))),
-        ("Executing the CI pipeline", "1"),
-        ("Code review before execution", "2"),
-    ], caption="Table 2 — How each defect was detected")
+    # Counted from the register itself, so the table cannot disagree with it.
+    # It previously filtered on the free-text "detected" field, which silently
+    # omitted the two defects whose text named no test-case ID: the rows summed
+    # to ten against a register of twelve.
+    detection = {}
+    for d in DEFECTS:
+        detection[d["found"]] = detection.get(d["found"], 0) + 1
+    by_execution = sum(n for how, n in detection.items() if how.startswith("Executing"))
+    by_review = len(DEFECTS) - by_execution
+    reviewed = ", ".join(d["id"] for d in DEFECTS if not d["found"].startswith("Executing"))
+    body += table(["Detection method", "Incidents"],
+                  [(e(how), str(n)) for how, n in
+                   sorted(detection.items(), key=lambda kv: (-kv[1], kv[0]))]
+                  + [("<strong>Total</strong>", "<strong>%d</strong>" % len(DEFECTS))],
+                  caption="Table 2 — How each defect was detected")
     body += """
-<div class="note"><strong>Ten of twelve defects were found by running something.</strong>
-Only DEF-011 and DEF-012 were caught by reading. That ratio is itself the argument for the
+<div class="note"><strong>%s of %s defects were found by running something.</strong>
+Only %s were caught by reading. That ratio is itself the argument for the
 project: inspection finds syntax and type faults, execution finds behaviour.</div>
-"""
+""" % (NUMBER_WORD.get(by_execution, by_execution).capitalize(),
+       NUMBER_WORD.get(len(DEFECTS), len(DEFECTS)), reviewed)
 
     # ---- 5 register
     body += '<h2 class="pagebreak">5. Incident register</h2>'
@@ -995,7 +1106,7 @@ project: inspection finds syntax and type faults, execution finds behaviour.</di
 
     # ---- 7 analysis
     body += '<h2 class="pagebreak">7. Analysis</h2>'
-    body += """
+    body += counts("""
 <h3>7.1 Where the defects were</h3>
 <p>Six incidents lie in the test framework, three in the CI pipeline, two in the
 performance test plan and one in the local harness. None lie in the application under
@@ -1030,12 +1141,12 @@ the fault from the application to the assertion.</li>
 </ul>
 
 <h3>7.4 Residual risk</h3>
-<p>All twelve incidents are closed and verified. Two known limitations remain, neither
+<p>All {defect_count_word} incidents are closed and verified. Two known limitations remain, neither
 a defect: the <code>remote</code> target is a third-party site that may change without
 notice, so results obtained against it have a shelf life; and the performance figures
 describe the local harness rather than AG Grid's production infrastructure. Both are
 stated wherever the corresponding numbers appear.</p>
-"""
+""")
     return body, docid
 
 
@@ -1323,12 +1434,14 @@ def build_rtm_tail(body, sel, cyp, jm, register, by_prefix, status_of):
         ("DEF-010", "REQ-10", "Pipeline published no results despite passing tests"),
         ("DEF-011", "REQ-10", "Build evidence would not have been archived"),
         ("DEF-012", "REQ-10", "Pipeline would have failed at its reporting step"),
+        ("DEF-013", "REQ-10", "Failure evidence was absent from the published report"),
+        ("DEF-014", "REQ-10", "A run verifying nothing was reported as verification"),
     ]
     rows = [("<code>%s</code>" % e(d), "<code>%s</code>" % e(r), e(why),
              pill("Closed", "closed")) for d, r, why in defect_map]
     body += table(["Incident", "Requirement at risk", "Effect on verification", "Status"],
                   rows, cls="data compact", caption="Table 4 — Defects traced to requirements")
-    body += ("<p>All twelve incidents are closed and their requirements subsequently "
+    body += ("<p>All %s incidents are closed and their requirements subsequently " % DEFECT_COUNT_WORD +
              "verified, so no requirement carries residual risk from a known defect.</p>")
 
     # ---- 7 coverage statistics
@@ -1641,7 +1754,7 @@ console, so a finished CI build can still be diagnosed;</li>
     body += "<h3>4.4 Results</h3>"
     body += stat_strip([
         ("92", "Test cases"), ("0", "Failures"),
-        ("12", "Defects found"), ("0", "Defects in AG Grid"),
+        (str(len(DEFECTS)), "Defects found"), ("0", "Defects in AG Grid"),
         ("100%", "Requirement coverage"),
     ])
     body += table(["Module", "Target", "Result"], [
@@ -1658,14 +1771,14 @@ console, so a finished CI build can still be diagnosed;</li>
                             "<strong>SUCCESS</strong>"),
     ], caption="Table 2 — Results from recorded runs, not estimates")
 
-    body += """
+    body += counts("""
 <div class="note"><strong>The headline finding: we found no defect in AG Grid.</strong>
 Across 82 automated test cases against both targets, the application behaved correctly in
-every verified scenario. Twelve defects <em>were</em> found and fixed, but they lay in our
+every verified scenario. {defect_count_word_cap} defects <em>were</em> found and fixed, but they lay in our
 own test code, our local harness and our CI configuration. Four of them first looked like
 AG Grid bugs. We report this plainly because the alternative — inventing findings against
 a mature, widely deployed product — would not survive a single question.</div>
-"""
+""")
     return body
 
 
@@ -1709,7 +1822,7 @@ def build_final_report_end(body, sel, cyp, jm, total_samples, total_errors):
 
     # ---- 6 conclusion
     body += "<h2>6. Conclusion</h2>"
-    body += """
+    body += counts("""
 <p>The project delivers a working, independent testing framework for AG Grid across all
 four required technologies, verified by recorded executions rather than by description.
 Ninety-two test cases trace to ten requirements with no coverage gaps, and the whole
@@ -1723,8 +1836,8 @@ DOM and its ARIA contract.</li>
 <li><strong>Honest reporting.</strong> Where a target cannot support a feature, the
 result is a skip with a written reason. A skip is never dressed up as a pass, and the
 traceability matrix records verification state per target so a gap stays visible.</li>
-<li><strong>Defects found by running, not by reading.</strong> Ten of the twelve defects
-were exposed by executing something. Two were caught by review. That ratio is the
+<li><strong>Defects found by running, not by reading.</strong> {by_execution_cap} of the {defect_count_word} defects
+were exposed by executing something. {by_review_cap} were caught by review. That ratio is the
 argument for automated testing in one line.</li>
 </ul>
 
@@ -1754,7 +1867,7 @@ notice, so results against it have a shelf life.</li>
 <p>Putting the project under version control with Jenkins reading the pipeline from the
 repository, so the job and the code cannot drift apart; cross-browser execution via a
 grid; and visual regression testing with a baseline image store.</p>
-"""
+""")
 
     # ---- 7 screenshots
     body += '<h2 class="pagebreak">7. Evidence — screenshots from real runs</h2>'

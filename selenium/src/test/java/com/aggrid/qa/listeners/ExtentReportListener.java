@@ -174,15 +174,21 @@ public class ExtentReportListener implements ISuiteListener, ITestListener {
     // ------------------------------------------------------------- helpers
 
     private void attachScreenshot(ExtentTest test, ITestResult result) {
-        Object attribute = result.getAttribute("screenshot");
-        if (!(attribute instanceof String path)) {
+        // Captures it here if ScreenshotListener has not already done so. This
+        // listener must not depend on that one having run first: TestNG does
+        // not guarantee the order of listeners declared in a suite XML, and
+        // relying on it previously meant the report was published with the
+        // failure described but no image attached. See FailureScreenshot.
+        Path path = FailureScreenshot.ensureCaptured(result);
+        if (path == null) {
+            test.log(Status.INFO, "No screenshot could be captured for this failure.");
             return;
         }
         try {
             // Relative to the report, so the HTML stays portable if the
             // reports directory is copied or archived by Jenkins.
             Path from = reportFile.toAbsolutePath().getParent();
-            String relative = from.relativize(Paths.get(path)).toString();
+            String relative = from.relativize(path).toString();
             test.addScreenCaptureFromPath(relative);
         } catch (Exception e) {
             test.log(Status.INFO, "Screenshot captured at " + path
