@@ -60,7 +60,7 @@ main() {
     set +e
     mvn test \
         -Dtarget="$TARGET" \
-        -Dheadless="$HEADLESS" \
+        -Dbrowser.headless="$HEADLESS" \
         -Dsuite="src/test/resources/suites/${SUITE}.xml"
     local status=$?
     set -e

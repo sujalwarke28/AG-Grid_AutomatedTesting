@@ -28,10 +28,10 @@
         <surefire.version>3.5.6</surefire.version>
         <compiler.plugin.version>3.14.1</compiler.plugin.version>
 
-        <!-- Overridable from the command line: -Dsuite=... -Dtarget=... -Dheadless=... -->
+        <!-- Overridable from the command line: -Dsuite=... -Dtarget=... -Dbrowser.headless=... -->
         <suite>src/test/resources/suites/regression.xml</suite>
         <target>remote</target>
-        <headless>true</headless>
+        <browser.headless>true</browser.headless>
     </properties>
 
     <dependencies>
@@ -102,7 +102,7 @@
                     <failIfNoTests>true</failIfNoTests>
                     <systemPropertyVariables>
                         <target>${target}</target>
-                        <headless>${headless}</headless>
+                        <browser.headless>${browser.headless}</browser.headless>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>

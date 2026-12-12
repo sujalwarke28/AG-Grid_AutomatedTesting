@@ -1,6 +1,7 @@
 package com.aggrid.qa.listeners;
 
 import com.aggrid.qa.base.BaseTest;
+import com.aggrid.qa.configuration.Configuration;
 import com.aggrid.qa.utilities.TestLog;
 import com.aventstack.extentreports.ExtentReports;
 import com.aventstack.extentreports.ExtentTest;
@@ -77,7 +78,8 @@ public class ExtentReportListener implements ISuiteListener, ITestListener {
         extent.setSystemInfo("Target", target);
         extent.setSystemInfo("Application under test", "AG Grid 36.3.0");
         extent.setSystemInfo("Browser", "Google Chrome");
-        extent.setSystemInfo("Headless", System.getProperty("headless", "true"));
+        extent.setSystemInfo("Headless",
+                String.valueOf(Configuration.get().headless()));
         extent.setSystemInfo("Framework", "Selenium 4 + TestNG, Page Object Model");
         extent.setSystemInfo("Java", System.getProperty("java.version"));
         extent.setSystemInfo("Operating system", System.getProperty("os.name")

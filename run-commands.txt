@@ -1,0 +1,24 @@
+# 1. Harness — fixes the "Cannot Connect Base Url" warning
+cd /Users/sujalwarke/Documents/STQA_MajorProject && python3 local-app/server.py --port 8000 &
+
+# 2. Cypress in Chrome  → UI at http://localhost:8899/__/
+cd /Users/sujalwarke/Documents/STQA_MajorProject/cypress && npx cypress open --e2e --browser chrome --port 8899
+
+# JMeter
+jmeter -t /Users/sujalwarke/Documents/STQA_MajorProject/jmeter/test-plans/ag-grid-api-load.jmx
+
+
+# Selenium (headed Chrome) — frees port 8000 first
+cd /Users/sujalwarke/Documents/STQA_MajorProject
+./scripts/run-selenium.sh --target local --headed
+
+#Chrome + AgGrid Website
+../scripts/run-selenium.sh --headed
+
+
+
+# For Terminal Output
+
+./scripts/run-cypress.sh                  # headless Chrome against local harness
+./scripts/run-selenium.sh --target local  # omit --headed to keep it headless
+./scripts/run-jmeter.sh                   # all four load scenarios (or: ./scripts/run-jmeter.sh baseline)

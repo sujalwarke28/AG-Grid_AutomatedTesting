@@ -22,6 +22,7 @@ Usage:  python3 scripts/generate-documents.py
 import glob
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -281,6 +282,14 @@ figure.shot figcaption { font-size: 8.3pt; color: #41536e; padding-top: 5pt;
 figure.shot figcaption strong { color: #16243a; }
 figure.shot figcaption span { color: #5d6b80; }
 
+figure.chart { margin: .9em 0 1.5em; break-inside: avoid; }
+figure.chart svg { display: block; width: 100%%; height: auto; }
+figure.chart figcaption { font-size: 8.3pt; color: #41536e; padding-top: 5pt;
+                          line-height: 1.5; border-top: .5pt solid #e2e7ef;
+                          margin-top: 5pt; }
+figure.chart figcaption strong { color: #16243a; }
+figure.chart figcaption span { color: #5d6b80; }
+
 .toc { font-size: 9.2pt; }
 .toc li { margin-bottom: .35em; }
 .pagebreak { break-before: page; }
@@ -357,6 +366,144 @@ STATUS_PILL = {
     "FAILED": lambda: pill("FAIL", "fail"),
     "SKIPPED": lambda: pill("SKIP", "skip"),
 }
+
+
+# ----------------------------------------------------------------- charts
+#
+# Static SVG, generated from the same JSON the tables are built from, so a
+# figure can never disagree with the table beside it.
+#
+# These are print figures. There is deliberately no hover layer and no dark
+# mode: the only medium is a PDF page. The palette is the validated
+# two-slot categorical pair (blue slot 1, orange slot 2); blue alone is used
+# wherever a chart carries a single series, because a lone series takes no
+# legend and needs no second hue.
+#
+# Slot 2 (orange) sits below 3:1 contrast on white, so the relief rule
+# applies: every bar carries a visible value label, and the full numbers
+# remain in the adjacent table.
+
+SERIES_1 = "#257de0"   # blue   — categorical slot 1
+SERIES_2 = "#f47230"   # orange — categorical slot 2
+INK      = "#1f2733"   # body text
+INK_MUTE = "#5d6b80"   # axis and secondary text
+GRID     = "#e6ebf2"   # recessive gridline
+AXIS     = "#c9d3e2"   # baseline
+
+
+def _nice_ceiling(value):
+    """Smallest 1/2/5x10^n step at or above value, so the axis ends on a
+    round number rather than on the data's maximum."""
+    if value <= 0:
+        return 1.0
+    exp = math.floor(math.log10(value))
+    base = 10.0 ** exp
+    for mult in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+        if value <= mult * base:
+            return mult * base
+    return 10.0 * base
+
+
+def _bar_path(x, y, w, h, r=4.0):
+    """A bar anchored to the baseline with its data-end rounded. The corners
+    at the baseline stay square, so the bar reads as growing out of the
+    axis rather than floating above it."""
+    r = min(r, w / 2.0, h) if h > 0 else 0.0
+    if r <= 0:
+        return "M%.2f %.2f H%.2f V%.2f H%.2f Z" % (x, y + h, x + w, y + h, x)
+    return ("M%.2f %.2f V%.2f Q%.2f %.2f %.2f %.2f H%.2f Q%.2f %.2f %.2f %.2f V%.2f Z"
+            % (x, y + h,
+               y + r,
+               x, y, x + r, y,
+               x + w - r,
+               x + w, y, x + w, y + r,
+               y + h))
+
+
+def svg_bar_chart(categories, series, y_label, value_fmt="%.1f",
+                  width=720.0, height=286.0):
+    """A grouped (or single-series) vertical bar chart as standalone SVG.
+
+    categories -- the x axis labels, in the order they should read
+    series     -- [(name, [value per category]), ...]; one entry means no legend
+    """
+    pal = (SERIES_1, SERIES_2)
+    multi = len(series) > 1
+
+    pad_l, pad_r, pad_t = 52.0, 10.0, 30.0 if not multi else 46.0
+    pad_b = 42.0
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    peak = max(max(vals) for _, vals in series)
+    top = _nice_ceiling(peak * 1.06)   # headroom for the value label
+
+    def y_of(v):
+        return pad_t + plot_h - (float(v) / top) * plot_h
+
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %g %g" '
+           'width="100%%" role="img" font-family="Helvetica Neue, Arial, sans-serif">'
+           % (width, height)]
+
+    # ---- gridlines and y scale, drawn first so marks sit on top
+    for i in range(5):
+        v = top * i / 4.0
+        y = y_of(v)
+        out.append('<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" '
+                   'stroke-width="1"/>' % (pad_l, y, pad_l + plot_w, y, GRID))
+        out.append('<text x="%.2f" y="%.2f" font-size="10" fill="%s" '
+                   'text-anchor="end">%s</text>'
+                   % (pad_l - 8, y + 3.4, INK_MUTE,
+                      ("%g" % v) if top >= 4 else ("%.1f" % v)))
+    out.append('<text x="0" y="%.2f" font-size="10" fill="%s">%s</text>'
+               % (pad_t - 8.0, INK_MUTE, e(y_label)))
+
+    # ---- bars
+    slot = plot_w / len(categories)
+    gap = 2.0                      # surface gap between adjacent fills
+    group_w = min(slot * 0.62, 108.0)
+    bar_w = (group_w - gap * (len(series) - 1)) / len(series)
+
+    for ci, cat in enumerate(categories):
+        cx = pad_l + slot * ci + slot / 2.0
+        x0 = cx - group_w / 2.0
+        for si, (_, vals) in enumerate(series):
+            v = float(vals[ci])
+            x = x0 + si * (bar_w + gap)
+            y = y_of(v)
+            h = pad_t + plot_h - y
+            out.append('<path d="%s" fill="%s"/>'
+                       % (_bar_path(x, y, bar_w, h), pal[si]))
+            # Direct value label: n is small, and slot 2 needs the relief.
+            out.append('<text x="%.2f" y="%.2f" font-size="9.5" fill="%s" '
+                       'text-anchor="middle">%s</text>'
+                       % (x + bar_w / 2.0, y - 5.0, INK, value_fmt % v))
+        out.append('<text x="%.2f" y="%.2f" font-size="10.5" fill="%s" '
+                   'text-anchor="middle">%s</text>'
+                   % (cx, pad_t + plot_h + 16.0, INK, e(cat)))
+
+    # ---- baseline
+    out.append('<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" '
+               'stroke-width="1"/>'
+               % (pad_l, pad_t + plot_h, pad_l + plot_w, pad_t + plot_h, AXIS))
+
+    # ---- legend, only when identity is actually ambiguous
+    if multi:
+        lx = 0.0
+        for si, (name, _) in enumerate(series):
+            out.append('<rect x="%.2f" y="2" width="9" height="9" rx="2" fill="%s"/>'
+                       % (lx, pal[si]))
+            out.append('<text x="%.2f" y="10.4" font-size="10" fill="%s">%s</text>'
+                       % (lx + 13, INK, e(name)))
+            lx += 13 + 7.2 * len(name) + 18
+    out.append("</svg>")
+    return "".join(out)
+
+
+def figure(svg, number, title, note):
+    return ('<figure class="chart">%s<figcaption><strong>Figure %s — %s</strong>'
+            '<span> %s</span></figcaption></figure>'
+            % (svg, number, e(title), e(note)))
 
 
 # =============================================================================
@@ -528,6 +675,33 @@ def build_execution_report_tail(body, sel, cyp, jm, by_class):
     body += table(["Scenario", "Samples", "Error rate", "Mean", "95th pct",
                    "Max", "Req/s"], rows,
                   caption="Table 3 — JMeter response time by load scenario")
+
+    # The table above carries every number; these two figures carry the shape
+    # of the result, which a column of milliseconds does not show. Both are
+    # generated from the same performance-summary.json, so they cannot drift
+    # away from the table.
+    names = list(jm["scenarios"].keys())
+    order = sorted(names, key=lambda n: jm["scenarios"][n]["throughputPerSecond"])
+    body += figure(
+        svg_bar_chart(
+            order,
+            [("Mean", [jm["scenarios"][n]["mean"] for n in order]),
+             ("95th percentile", [float(jm["scenarios"][n]["p95"]) for n in order])],
+            "Response time (ms)"),
+        "1", "HTTP response time by load scenario",
+        "Scenarios are ordered left to right by achieved throughput, so the x axis "
+        "reads as increasing load. Mean and 95th percentile share one axis because "
+        "both are milliseconds. Values are labelled on every bar; the same figures "
+        "appear in Table 3.")
+    body += figure(
+        svg_bar_chart(
+            order,
+            [("Throughput", [jm["scenarios"][n]["throughputPerSecond"] for n in order])],
+            "Requests per second", value_fmt="%.1f"),
+        "2", "Achieved throughput by load scenario",
+        "A single series, so no legend is needed. This is the load actually "
+        "sustained, measured from the recorded samples, not the load requested "
+        "by the thread-group configuration.")
     body += ("""<div class="note"><strong>Scope limit, stated deliberately.</strong>
 These figures describe the local harness server on the test machine. They are
 <em>not</em> AG Grid's production performance, and no load was generated against
@@ -1531,6 +1705,11 @@ def main():
                       document(docid, "Final Submission Report",
                                "AG Grid — Final Submission Report", body)))
 
+    body, docid = build_concepts_guide()
+    documents.append(("AG-Grid-Testing-Concepts-Guide",
+                      document(docid, "Testing Concepts Guide",
+                               "AG Grid — Testing Concepts Guide", body)))
+
     for name, markup in documents:
         html_path = os.path.join(BUILD, name + ".html")
         pdf_path = os.path.join(ROOT, name + ".pdf")
@@ -1884,6 +2063,648 @@ grid; and visual regression testing with a baseline image store.</p>
 </figure>""" % {"path": path, "caption": e(caption), "note": note, "n": i}
 
     return body
+
+
+
+
+# =============================================================================
+# DOCUMENT 5 — SOFTWARE TESTING CONCEPTS GUIDE
+# =============================================================================
+#
+# A teaching document rather than a results document. The other four report
+# what was executed; this one explains the ideas those executions rest on, in
+# plain language, and points at the place in this repository where each idea
+# is actually used. Anything claimed here is claimed because the code does it:
+# the "where it appears" column is the check on that.
+
+STLC_PHASES = [
+    ("1. Requirement analysis",
+     "Work out what has to be verified, and whether it can be verified at all.",
+     "Ten requirements, REQ-01 to REQ-10, each tied to an ISO/IEC 25010 quality "
+     "characteristic. DOM inspection of the public demo belongs here too: it showed "
+     "pagination was switched off, which changed what could be verified where."),
+    ("2. Test planning",
+     "Decide the scope, the tools, the environment, the risks and who does what.",
+     "<code>documentation/TEST_PLAN.md</code> — strategy, coverage, exclusions, and the "
+     "decision to test two targets rather than one."),
+    ("3. Test case design",
+     "Write the actual test cases and the data they need, before running anything.",
+     "<code>documentation/TEST_CASES.md</code>: 92 cases with IDs, each traced to a "
+     "requirement. The Page Object Model and the Cypress custom commands are the "
+     "reusable vocabulary those cases are written in."),
+    ("4. Test environment setup",
+     "Build the place the tests will run, so results mean the same thing twice.",
+     "<code>local-app/</code>: a fixed 1,000-row dataset served by a dependency-free "
+     "Python server, plus <code>config/local.properties</code> and "
+     "<code>config/remote.properties</code> to switch targets."),
+    ("5. Test execution",
+     "Run the tests, record what happened, and raise a defect for anything that fails.",
+     "<code>scripts/run-*.sh</code> and the Jenkins pipeline. Evidence lands in "
+     "<code>reports/</code>: the Extent report, the execution summary, the JMeter "
+     "dashboards, and a screenshot for any failure."),
+    ("6. Test cycle closure",
+     "Report the results, measure the coverage, and write down what was learnt.",
+     "The four PDFs: Test Execution Report, Defect Report, Traceability Matrix and "
+     "Final Submission Report — plus <code>FUTURE_SCOPE.md</code> for what a next "
+     "iteration would add."),
+]
+
+TESTING_TYPES = [
+    ("Unit testing",
+     "Test the smallest piece of code on its own, usually a single function.",
+     "No", "We do not own AG Grid's source, so there is no unit to reach into."),
+    ("Integration testing",
+     "Check that two or more parts work correctly once joined together.",
+     "Partly", "The grid is exercised against the data API that feeds it."),
+    ("System testing",
+     "Test the whole assembled application as a user would meet it.",
+     "Yes", "Every Selenium and Cypress test drives the complete running grid."),
+    ("End-to-end testing",
+     "Follow one complete journey through the real stack, start to finish.",
+     "Yes", "Load the page, sort, filter, page, select, and verify what is displayed."),
+    ("Acceptance testing",
+     "Confirm the system meets the requirements that were agreed up front.",
+     "Yes", "Every test traces to one of REQ-01 to REQ-10 in the traceability matrix."),
+    ("Smoke testing",
+     "A quick, shallow check that the build is healthy enough to test properly.",
+     "Yes", "<code>smoke.xml</code> — five tests covering data integrity and sorting."),
+    ("Sanity testing",
+     "A narrow re-check that one specific fix actually works.",
+     "Yes", "Each of the fourteen defects was re-verified individually after its fix."),
+    ("Regression testing",
+     "Re-run the old tests to prove a change has not broken what already worked.",
+     "Yes", "<code>regression.xml</code> — all 43 Selenium tests, run after every change."),
+    ("Functional testing",
+     "Does the software do the things it is supposed to do?",
+     "Yes", "Sorting, filtering, pagination, selection, column operations."),
+    ("Non-functional testing",
+     "Not what it does, but how well — speed, capacity, reliability.",
+     "Yes", "The entire JMeter module."),
+    ("Performance testing",
+     "Measure how fast the system responds and how much it can get through.",
+     "Yes", "Response time and throughput recorded at four concurrency levels."),
+    ("Load testing",
+     "Behaviour under the amount of traffic you actually expect.",
+     "Yes", "The <code>low</code> (5 users) and <code>moderate</code> (20 users) scenarios."),
+    ("Stress testing",
+     "Deliberately push past normal load to find where it breaks.",
+     "Yes", "The <code>concurrent</code> scenario, 50 users — this is what exposed "
+     "DEF-009, a real capacity limit in the harness."),
+    ("Spike testing",
+     "A sudden, sharp jump in users rather than a gradual climb.",
+     "No", "Every scenario here ramps up gradually on purpose."),
+    ("Soak (endurance) testing",
+     "Hold a steady load for a long time to catch slow leaks and decay.",
+     "No", "The longest scenario runs 60 seconds; a soak test runs for hours."),
+    ("Black-box testing",
+     "Test only the visible behaviour, with no view of the code inside.",
+     "Yes", "The central stance of this project: AG Grid is a third-party product and "
+     "its source is never consulted."),
+    ("White-box testing",
+     "Write tests using knowledge of the internal code and its branches.",
+     "No", "Not available to us for the application under test."),
+    ("Grey-box testing",
+     "Partial inside knowledge — the structure, not the source.",
+     "Yes", "Locators are derived from AG Grid's real DOM and its ARIA attributes."),
+    ("API testing",
+     "Call the endpoints directly, with no user interface involved.",
+     "Yes", "The three JMeter samplers, and <code>cy.request</code> in the Cypress "
+     "data-contract spec."),
+    ("Data-driven testing",
+     "Run the same test repeatedly with different sets of input data.",
+     "Yes", "<code>jmeter/test-data/query-mix.csv</code> feeds a different filter, sort "
+     "and page to each request."),
+    ("Negative testing",
+     "Feed in the empty, the invalid and the broken, and check it copes.",
+     "Yes", "An empty payload must raise the no-rows overlay; a failed request must "
+     "leave the grid shell standing."),
+    ("Accessibility testing",
+     "Check the software can be used with assistive technology such as a screen reader.",
+     "Partly", "The ARIA contract is asserted — <code>aria-rowcount</code>, "
+     "<code>aria-sort</code> — but no full audit was done."),
+    ("Cross-browser testing",
+     "Confirm the same behaviour in different browsers.",
+     "No", "Chrome only. Recorded as future scope rather than claimed."),
+    ("Exploratory testing",
+     "Investigate by hand, without a script, to learn how it really behaves.",
+     "Yes", "Manual DOM inspection is how we discovered the public demo disables "
+     "pagination and offers no per-column filters."),
+]
+
+SELENIUM_CONCEPTS = [
+    ("Basics", [
+        ("WebDriver",
+         "A library that drives a real browser by sending it commands over a standard "
+         "protocol, the way a person would.",
+         "<code>BrowserFactory</code> creates a <code>ChromeDriver</code>."),
+        ("Driver binary and Selenium Manager",
+         "The browser needs a matching helper program. Selenium 4 downloads and matches "
+         "it for you.",
+         "Why this project has no WebDriverManager dependency at all."),
+        ("Locator",
+         "The address of an element on the page — by id, by CSS selector, or by XPath.",
+         "Every locator lives in one file, <code>GridLocators</code>, so a DOM change is "
+         "a one-line fix."),
+        ("WebElement and actions",
+         "A handle on one element, which you can click, type into, or read text from.",
+         "Used throughout the component classes."),
+        ("Headless mode",
+         "Run the browser with no visible window — needed on a server, and faster.",
+         "<code>--headless=new</code>, with a fixed window size so the number of "
+         "rendered rows stays predictable."),
+    ]),
+    ("Intermediate", [
+        ("Synchronisation, and why <code>sleep</code> is wrong",
+         "A browser is slower than your code. A fixed sleep is either too short (flaky) "
+         "or too long (slow); waiting for a condition is both correct and fast.",
+         "There is no fixed sleep anywhere in the Selenium suite."),
+        ("Implicit wait",
+         "A global 'keep retrying for N seconds' applied to every element lookup. Blunt, "
+         "and it interacts badly with explicit waits.",
+         "Deliberately not used; the page load timeout is set instead."),
+        ("Explicit wait",
+         "Wait for one specific condition — visible, clickable, gone — and no longer.",
+         "<code>WaitUtility</code> wraps <code>WebDriverWait</code> with "
+         "<code>ExpectedConditions</code>."),
+        ("StaleElementReferenceException",
+         "You held onto an element, the page re-rendered, and your handle now points at "
+         "nothing. Very common with virtualised grids.",
+         "<code>WaitUtility</code> explicitly ignores it while polling, so a re-render "
+         "retries instead of failing."),
+        ("Assertion",
+         "The line that decides pass or fail by comparing what you got with what you "
+         "expected. A test with no assertion proves nothing.",
+         "TestNG's <code>assertEquals</code>, <code>assertTrue</code> and friends."),
+        ("Test fixture (setup and teardown)",
+         "The before-and-after scaffolding, so each test starts from a known state. "
+         "Per-class work (open and close the browser) is separated from per-test work "
+         "(reset the grid), because opening a browser for all 43 tests would be slow.",
+         "<code>BaseTest</code>: <code>@BeforeClass</code> and <code>@AfterClass</code> "
+         "own the driver; <code>@BeforeMethod</code> calls "
+         "<code>resetToDefaultState()</code> before every test."),
+    ]),
+    ("Advanced", [
+        ("Page Object Model (POM)",
+         "Each page or widget becomes a class. Tests say what they want "
+         "(<code>sortColumn</code>); the class knows how to do it. Change the page, fix "
+         "one class, and every test is fixed.",
+         "<code>BasePage</code> and <code>AgGridPage</code>, with five component "
+         "classes beneath them."),
+        ("Component objects",
+         "A page too big for one class is split by region, so no single class grows "
+         "unmanageable.",
+         "Header, body, pagination, filter and selection components."),
+        ("Actions class",
+         "For input the browser treats as physical: drag, hover, key combinations.",
+         "Used for column resizing, which a plain click cannot do."),
+        ("JavascriptExecutor",
+         "Run JavaScript inside the page when WebDriver alone cannot reach something.",
+         "Used where an element is present but not interactable by a normal click."),
+        ("Listeners",
+         "Hooks that run automatically on each test event, so reporting is not copied "
+         "into every test.",
+         "Three of them: screenshot on failure, Extent report, execution summary."),
+        ("Suite file",
+         "An XML file choosing which tests run, in what order, with which listeners.",
+         "<code>regression.xml</code> (43 tests) and <code>smoke.xml</code> (5)."),
+        ("Listener order is not guaranteed",
+         "Two listeners must never depend on which runs first. If they must share work, "
+         "share a function, not an assumption.",
+         "DEF-013: exactly this mistake. The screenshot is now taken by whichever "
+         "listener asks first."),
+        ("Skip with a reason",
+         "When a feature is absent on this target, the test must record 'not verified', "
+         "never quietly pass.",
+         "<code>requireFeature</code> throws a <code>SkipException</code> carrying the "
+         "reason into the report."),
+    ]),
+]
+
+CYPRESS_CONCEPTS = [
+    ("Basics", [
+        ("Runs inside the browser",
+         "Unlike Selenium, which drives the browser from outside, Cypress executes in "
+         "the same page as the application. It can therefore see the application's own "
+         "network traffic.",
+         "This is why the data-contract spec exists at all."),
+        ("<code>cy.visit</code>, <code>cy.get</code>, <code>.should</code>",
+         "Go to a page, find elements, assert something about them. Three commands "
+         "cover most tests.",
+         "Used in all six specs."),
+        ("Mocha and Chai",
+         "The surrounding test structure (<code>describe</code>, <code>it</code>) and "
+         "the readable assertion language.",
+         "Cypress bundles both."),
+        ("Interactive versus headless",
+         "<code>cypress open</code> to watch and debug; <code>cypress run</code> for CI.",
+         "<code>run-cypress.sh</code> uses the headless form."),
+    ]),
+    ("Intermediate", [
+        ("Automatic waiting and retry-ability",
+         "Cypress re-tries a command and its assertion until they pass or time out, so "
+         "you almost never write a wait.",
+         "Why the Cypress suite finishes in about ten seconds against the harness."),
+        ("The command queue",
+         "Commands are enqueued and run asynchronously, not line by line. You cannot "
+         "assign a value out of <code>cy.get</code> directly; you work inside "
+         "<code>.then()</code>.",
+         "The reason the custom commands return chainables."),
+        ("Configuration and <code>Cypress.expose</code>",
+         "Non-secret settings passed into the run. Cypress 16 removed "
+         "<code>Cypress.env()</code> for this and reserves <code>env</code> for secrets.",
+         "<code>cypress.config.js</code> defines the two targets and their feature flags."),
+        ("Screenshot on failure",
+         "A picture of the page at the moment the test failed, saved automatically.",
+         "<code>screenshotOnRunFailure: true</code>. Video is off deliberately: it costs "
+         "disk and adds nothing a screenshot does not."),
+        ("JUnit XML reporter",
+         "Results in the machine-readable format CI servers understand.",
+         "Written to <code>reports/cypress/junit/</code> and consumed by Jenkins."),
+    ]),
+    ("Advanced", [
+        ("Custom commands",
+         "Your own vocabulary added to <code>cy</code>. This is Cypress's answer to the "
+         "Page Object Model: the logic lives in one place, not in every spec.",
+         "Twenty of them in <code>support/commands.js</code>, such as "
+         "<code>sortColumn</code> and <code>applyQuickFilter</code>."),
+        ("Network interception",
+         "Watch, delay, fake or break the application's own HTTP calls.",
+         "<code>cy.intercept</code> serves an empty payload to prove the no-rows "
+         "overlay, and forces a failure to prove the grid shell survives. Selenium "
+         "cannot do this."),
+        ("Direct API calls",
+         "Call an endpoint from the test without going through the UI.",
+         "<code>cy.request</code> checks the rendered rows match the data actually "
+         "fetched."),
+        ("Conditional skip",
+         "Decide at run time that a test does not apply here, and say so.",
+         "<code>this.skip()</code> with a logged reason — which requires a "
+         "<code>function</code> expression, not an arrow, for <code>this</code> to exist."),
+        ("Settling a value",
+         "With virtualised rows the count changes for a few frames. Poll until it stops "
+         "changing rather than asserting on the first reading.",
+         "<code>gridColumnValuesSettled</code> and "
+         "<code>waitForRowCountToSettle</code>."),
+        ("Known limitations",
+         "Because it lives in the page: one browser tab, one origin, and no true "
+         "cross-origin navigation.",
+         "Part of why the project keeps Selenium as well, rather than choosing one tool."),
+    ]),
+]
+
+JMETER_CONCEPTS = [
+    ("Basics", [
+        ("Test plan",
+         "The container holding everything: the users, the requests and the checks.",
+         "<code>jmeter/test-plans/ag-grid-api-load.jmx</code>."),
+        ("Thread group",
+         "Your virtual users. Threads is how many, ramp-up is how long they take to all "
+         "arrive, duration is how long they keep going.",
+         "One thread group, driven from the command line so one plan serves four "
+         "scenarios."),
+        ("Sampler",
+         "One request that gets measured. For a web API, an HTTP Request.",
+         "Three: the page shell, a filtered and sorted page of rows, and a full-scan "
+         "summary."),
+        ("Non-GUI mode",
+         "Always run a real test from the command line. The GUI is for building the "
+         "plan, and it distorts the numbers.",
+         "<code>run-jmeter.sh</code> never opens the GUI."),
+    ]),
+    ("Intermediate", [
+        ("Config elements",
+         "Shared settings so every request need not repeat them: the base host, the "
+         "headers, the cookies.",
+         "HTTP Request Defaults, Header Manager and Cookie Manager."),
+        ("Assertions",
+         "A load test that does not check its responses is measuring the speed of error "
+         "pages. Assert, then measure.",
+         "Three Response Assertions for HTTP 200, plus a JSON Path Assertion on the "
+         "payload."),
+        ("Assert the shape, not a value you do not control",
+         "If a request filters by a changing parameter, its total is not fixed. "
+         "Asserting a constant produces false failures.",
+         "DEF-008: <code>total == 1000</code> failed a third of the time at one user. "
+         "Replaced with a numeric-shape check."),
+        ("CSV Data Set Config",
+         "Feed each request different data from a file, so you are not measuring one "
+         "cached query over and over.",
+         "<code>query-mix.csv</code> supplies a mix of filters, sorts and pages."),
+        ("Results file and dashboard",
+         "The raw <code>.jtl</code> holds one line per request; the HTML dashboard turns "
+         "it into graphs.",
+         "<code>jmeter/results/*.jtl</code> and <code>reports/jmeter/&lt;scenario&gt;/</code>."),
+    ]),
+    ("Advanced", [
+        ("Timers and controlled throughput",
+         "Without a timer, virtual users hammer as fast as they can. A timer sets a "
+         "deliberate request rate.",
+         "A Constant Throughput Timer, set per scenario."),
+        ("The zero-throughput trap",
+         "A target rate of zero means 'send nothing'. JMeter obeys silently: the run "
+         "succeeds and collects no data.",
+         "DEF-007, the worst defect found in this project. The summariser now refuses "
+         "an empty results file."),
+        ("Percentiles beat averages",
+         "The mean hides the slow requests. p95 means 95% of requests were at least "
+         "this fast, and it is what users actually feel.",
+         "Every scenario reports min, mean, median, p90, p95, p99 and max."),
+        ("Throughput versus response time",
+         "Throughput is requests per second (how much work). Response time is how long "
+         "each one took. A system can be fast and low-throughput, or the reverse.",
+         "Both are reported: 89.8 requests per second at 50 users, 2.1 ms mean."),
+        ("Error percentage",
+         "The share of requests that failed. A fast run with 30% errors is a failed run.",
+         "0.00% in all four scenarios — after DEF-008 and DEF-009 were fixed."),
+        ("Parameterising from the command line",
+         "Pass values in with <code>-J</code> so one plan covers many scenarios instead "
+         "of copying the file.",
+         "<code>-Jthreads</code>, <code>-Jrampup</code> and <code>-Jduration</code> "
+         "produce baseline, low, moderate and concurrent."),
+        ("What the numbers do and do not describe",
+         "A load test measures the endpoint you pointed it at, and nothing else.",
+         "These figures describe a single-process Python harness on one laptop. They are "
+         "stated as such wherever they appear, and are not AG Grid's production "
+         "performance."),
+    ]),
+]
+
+CORE_CONCEPTS = [
+    ("Fundamentals", [
+        ("Verification and validation",
+         "Verification asks 'did we build it right?'. Validation asks 'did we build the "
+         "right thing?'.",
+         "Verification is the whole suite. Validation is the traceability matrix, which "
+         "ties every test back to a stated requirement."),
+        ("Error, defect, failure",
+         "A person makes an <em>error</em>; it leaves a <em>defect</em> in the artefact; "
+         "running the defect causes a <em>failure</em>.",
+         "All fourteen entries in the Defect Report are defects, each found through an "
+         "observed failure."),
+        ("Quality assurance versus quality control",
+         "QA improves the process so defects are less likely. QC inspects the product to "
+         "find the defects that got through.",
+         "QC is the test runs; QA is the Page Object Model, the CI pipeline and the "
+         "guards added after each defect."),
+        ("Test case",
+         "A named check with a precondition, steps, and one expected result. If nobody "
+         "can tell whether it passed, it is not a test case.",
+         "92 of them, each with an ID such as <code>SEL-SRT-06</code>."),
+        ("Expected versus actual",
+         "The whole of testing in two words. You must state the expected result "
+         "<em>before</em> you see the actual one, or you will rationalise whatever "
+         "happens.",
+         "Every defect entry records both, separately."),
+        ("Test oracle",
+         "However you know what the right answer is. Without one, you cannot test, only "
+         "observe.",
+         "Here it is the data: the grid's displayed values are compared against the "
+         "dataset the server actually served."),
+    ]),
+    ("Writing tests that stay useful", [
+        ("Determinism",
+         "The same test on the same build must give the same answer every time.",
+         "The reason the local harness exists: a fixed 1,000-row dataset and no network."),
+        ("Flaky test",
+         "A test that passes and fails without the code changing. Worse than no test, "
+         "because it teaches the team to ignore red.",
+         "Attacked by waiting on conditions, settling virtualised counts, and running "
+         "classes sequentially."),
+        ("Test isolation",
+         "No test may depend on another having run first, or on the leftovers of one.",
+         "<code>resetToDefaultState()</code> before each test, and a fresh browser per "
+         "test class."),
+        ("Idempotency",
+         "Running a thing twice leaves the same result as running it once.",
+         "DEF-013's fix: whichever listener asks for the screenshot first takes it, so "
+         "one failure can never produce two images."),
+        ("Single source of truth",
+         "Each fact lives in exactly one place, so it cannot drift out of agreement with "
+         "itself.",
+         "Locators in <code>GridLocators</code>; the defect counts in these documents "
+         "computed from the register rather than typed."),
+        ("Self-verifying reports",
+         "A report assembled from the run cannot flatter it.",
+         "<code>generate-documents.py</code> reads the execution summaries, so no figure "
+         "in these PDFs is typed by hand."),
+    ]),
+    ("Judging and recording what you find", [
+        ("Severity versus priority",
+         "Severity is how much damage the defect does. Priority is how soon it should be "
+         "fixed. They are set by different people and often differ.",
+         "Both recorded for all fourteen defects; DEF-005 is Minor severity but Medium "
+         "priority because it blocked a whole test."),
+        ("Defect life cycle",
+         "New, assigned, fixed, retested, closed — or reopened, or rejected as not a "
+         "defect.",
+         "All fourteen are Closed, each with a verification line stating how that was "
+         "confirmed."),
+        ("Root cause",
+         "The reason the defect existed, not the symptom you noticed.",
+         "DEF-002's symptom was 'twice as many columns'; the cause was a locator that "
+         "also matched filter cells."),
+        ("Traceability",
+         "Every requirement maps to tests, and every test back to a requirement. It "
+         "answers 'is anything untested?' and 'is anything tested for no reason?'.",
+         "The Traceability Matrix, traced in both directions and extended to defects."),
+        ("Coverage, honestly stated",
+         "The share of what you meant to verify that you actually verified. A skip is a "
+         "gap, not a pass.",
+         "13 Selenium tests skip on the public demo, each with a written reason, because "
+         "that target disables the features they check."),
+        ("Evidence",
+         "A result nobody can inspect afterwards is an assertion, not a finding.",
+         "Extent report, per-run log file, failure screenshots, raw <code>.jtl</code> "
+         "files, and the Jenkins console log."),
+    ]),
+    ("Process and automation", [
+        ("Smoke versus regression",
+         "Smoke is a few minutes and asks 'is this build worth testing?'. Regression is "
+         "the full suite and asks 'did we break anything?'.",
+         "<code>smoke.xml</code> (5 tests) and <code>regression.xml</code> (43)."),
+        ("Shift-left",
+         "Test as early as possible, because a defect costs less the sooner it is found.",
+         "Two defects were caught by code review before the pipeline ever ran."),
+        ("Continuous integration",
+         "Every change is built and tested automatically, so breakage surfaces in "
+         "minutes rather than at the end.",
+         "The Jenkins pipeline, which runs all three modules on demand."),
+        ("Pipeline as code",
+         "The build definition lives in the repository and is reviewed like any other "
+         "code, instead of being clicked into a web form.",
+         "<code>jenkins/Jenkinsfile</code>, a declarative pipeline of six stages."),
+        ("Build gate",
+         "A failing test must fail the build. If it does not, the test is decoration.",
+         "<code>testFailureIgnore</code> is false, and after DEF-014 "
+         "<code>failIfNoTests</code> is true, so a run that verifies nothing also fails."),
+        ("Risk-based testing",
+         "Spend your effort where failure would hurt most, since you can never test "
+         "everything.",
+         "Sorting and filtering carry the most tests because they are the features most "
+         "used and most easily wrong."),
+        ("Test pyramid",
+         "Many fast low-level tests, fewer slow end-to-end ones. This project is "
+         "deliberately top-heavy because no lower level is reachable.",
+         "Stated as a constraint in the Test Plan rather than hidden."),
+        ("Entry and exit criteria",
+         "Agree before you start what must be true to begin testing, and what must be "
+         "true to stop.",
+         "Exit here: every requirement verified on at least one target, every skip "
+         "justified, every defect closed."),
+    ]),
+]
+
+VIVA_TERMS = [
+    ("Why a Page Object Model?",
+     "So a change to the page is one edit, not forty. Tests describe intent; page "
+     "classes hold the detail."),
+    ("Why never use <code>Thread.sleep</code>?",
+     "A fixed wait is either too short, which is flaky, or too long, which is slow. Wait "
+     "for a condition instead."),
+    ("Difference between severity and priority?",
+     "Severity is how bad the damage is; priority is how soon it gets fixed."),
+    ("Why does a skipped test matter?",
+     "Because 'not verified' is not 'working'. A skip that is reported as a pass is a "
+     "lie about coverage."),
+    ("What does p95 mean?",
+     "95% of requests were at least this fast. It describes the experience the average "
+     "hides."),
+    ("Why assert in a load test?",
+     "Otherwise you may be measuring how quickly the server returns errors."),
+    ("What is the worst kind of test defect?",
+     "One that reports success while verifying nothing — DEF-007 and DEF-014 in this "
+     "project."),
+    ("Selenium or Cypress?",
+     "Selenium drives the browser from outside and handles many browsers. Cypress runs "
+     "inside the page and can intercept the application's own network calls. This "
+     "project uses both, for those different reaches."),
+    ("What is a flaky test?",
+     "One that passes and fails without the code changing. It must be fixed or deleted, "
+     "never ignored."),
+    ("How do you test something you cannot modify?",
+     "Black-box, through its real interface: the DOM, the ARIA attributes and the HTTP "
+     "endpoints."),
+]
+
+
+def concept_group_tables(groups, headers):
+    out = ""
+    for n, (heading, rows) in enumerate(groups, 1):
+        out += "<h3>%s</h3>" % e(heading)
+        out += table(headers, [(("<strong>%s</strong>" % c), w, p) for c, w, p in rows],
+                     cls="data compact")
+    return out
+
+
+def build_concepts_guide():
+    docid = "AGQA-CG-001"
+    body = cover(
+        "Software Testing and Quality Assurance",
+        "Testing Concepts Guide",
+        "The concepts behind this project, explained plainly",
+        docid, "1.0",
+        'Terminology follows <strong>ISTQB</strong> usage and '
+        '<strong>ISO/IEC/IEEE 29119</strong>; quality characteristics follow '
+        '<strong>ISO/IEC 25010:2011</strong>.',
+        [("Document ID", docid), ("Version", "1.0"), ("Status", "Approved"),
+         ("Date of issue", TODAY), ("Author", AUTHOR), ("Course", COURSE),
+         ("System under test", SYSTEM),
+         ("Concepts covered", "%d" % (
+             sum(len(r) for _, r in CORE_CONCEPTS)
+             + sum(len(r) for _, r in SELENIUM_CONCEPTS)
+             + sum(len(r) for _, r in CYPRESS_CONCEPTS)
+             + sum(len(r) for _, r in JMETER_CONCEPTS))),
+         ("Types of testing", "%d" % len(TESTING_TYPES))])
+
+    body += """
+<h2>1. How to read this guide</h2>
+<p>The other four documents in this submission report <em>what was executed</em>. This one
+explains <em>the ideas those executions rest on</em>, in the plainest language the subject
+allows.</p>
+<p>Every concept is given in three parts: its name, an explanation a reader meeting it for
+the first time can follow, and the place in this project where it is actually used. That
+third column is the discipline of the document. A concept earns its place here by being
+used, not by appearing in a syllabus, and where this project does <strong>not</strong> do
+something the guide says so plainly rather than implying otherwise.</p>
+<div class="note"><strong>One idea underlies most of the rest.</strong> A test exists to
+tell you something you did not already know, and a test that cannot fail tells you nothing.
+Much of what follows &mdash; assertions, determinism, build gates, honest skips &mdash; is
+machinery for keeping that property true.</div>
+"""
+
+    body += "<h2>2. The Software Testing Life Cycle</h2>"
+    body += ("<p>The STLC is the order in which testing work happens. Each phase has an "
+             "entry condition, an output, and a reason to exist; skipping one does not "
+             "save time, it moves the cost later.</p>")
+    body += table(["Phase", "In one line", "What it was in this project"],
+                  [(("<strong>%s</strong>" % e(p)), o, w) for p, o, w in STLC_PHASES],
+                  cls="data compact",
+                  caption="Table 1 — The six phases of the STLC")
+    body += ("<p>Defect reporting and retesting are not a seventh phase. They sit inside "
+             "execution and loop: a failure is raised, fixed, and the test is run again "
+             "until it passes for the right reason.</p>")
+
+    body += '<h2 class="pagebreak">3. Types of testing</h2>'
+    body += ("<p>These are not rival techniques; they answer different questions, and most "
+             "projects need several. The last column records what this project did, "
+             "including where it did nothing.</p>")
+    body += table(["Type", "In simple words", "Here?", "Why, in this project"],
+                  [(("<strong>%s</strong>" % e(t)), w,
+                    pill(u, {"Yes": "pass", "No": "fail", "Partly": "skip"}[u]), why)
+                   for t, w, u, why in TESTING_TYPES],
+                  cls="data compact",
+                  caption="Table 2 — %d types of testing, and which this project used"
+                          % len(TESTING_TYPES))
+    yes = sum(1 for t in TESTING_TYPES if t[2] == "Yes")
+    partly = sum(1 for t in TESTING_TYPES if t[2] == "Partly")
+    body += ("<p>Of the %d types listed, this project performs %d fully and %d in part. "
+             "The remainder are named deliberately: a reader can see the shape of what "
+             "was not attempted, which is itself part of an honest test report.</p>"
+             % (len(TESTING_TYPES), yes, partly))
+
+    body += '<h2 class="pagebreak">4. Core testing and quality concepts</h2>'
+    body += ("<p>The vocabulary the rest of the submission is written in, grouped by the "
+             "question each group answers.</p>")
+    body += concept_group_tables(
+        CORE_CONCEPTS, ["Concept", "In simple words", "Where it appears here"])
+
+    body += '<h2 class="pagebreak">5. Selenium, from basics to advanced</h2>'
+    body += ("<p>Selenium drives a real browser from outside it, over a standard protocol. "
+             "It is the oldest and most portable of the three tools, and the least "
+             "forgiving: it will do exactly what you asked, at the moment you asked, "
+             "whether or not the page is ready.</p>")
+    body += concept_group_tables(
+        SELENIUM_CONCEPTS, ["Concept", "In simple words", "Where it appears here"])
+
+    body += '<h2 class="pagebreak">6. Cypress, from basics to advanced</h2>'
+    body += ("<p>Cypress runs <em>inside</em> the page with the application. That single "
+             "architectural difference explains both its conveniences &mdash; automatic "
+             "waiting, network interception &mdash; and its limits.</p>")
+    body += concept_group_tables(
+        CYPRESS_CONCEPTS, ["Concept", "In simple words", "Where it appears here"])
+
+    body += '<h2 class="pagebreak">7. JMeter, from basics to advanced</h2>'
+    body += ("<p>JMeter does not open a browser. It sends HTTP requests from many threads "
+             "at once and records how long each took, which answers a question no browser "
+             "test can: what happens when many users arrive together.</p>")
+    body += concept_group_tables(
+        JMETER_CONCEPTS, ["Concept", "In simple words", "Where it appears here"])
+
+    body += '<h2 class="pagebreak">8. Ten questions worth being able to answer</h2>'
+    body += ("<p>Short answers to the questions this project most invites. Each is covered "
+             "at length above.</p>")
+    body += table(["Question", "Short answer"],
+                  [(("<strong>%s</strong>" % q), a) for q, a in VIVA_TERMS],
+                  cls="data compact", caption="Table 3 — Quick revision")
+    body += """
+<div class="note"><strong>The one finding to remember.</strong> Across 82 automated test
+cases, no defect was found in AG Grid. Fourteen were found in our own test code, our local
+harness and our CI configuration &mdash; and twelve of those fourteen were exposed by
+running something, not by reading it. That ratio is the argument for automated testing in
+a single line.</div>
+"""
+    return body, docid
+
 
 
 if __name__ == "__main__":

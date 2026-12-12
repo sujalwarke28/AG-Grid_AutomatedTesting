@@ -1,0 +1,12 @@
+Deliverables :
+1. Build a Page Object Model (POM) framework and automate 6 critical scenarios using
+Selenium.
+2. Automate 1 scenarios using Cypress.
+3. Create 3 JMeter load test scenarios.
+4. Generate extent reports
+5. Add screenshots and logging features as well
+6. Defect Report
+7. Traceability Matrix
+8. Jenkins pipeline
+
+
